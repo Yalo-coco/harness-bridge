@@ -1,0 +1,7 @@
+{
+  "display_name": "Botmux Antigravity Bridge",
+  "description": "Local loopback bridge allowing Botmux agy-bridge plugin to continue Antigravity App conversations via agentapi.",
+  "command": "node",
+  "args": ["server.mjs"],
+  "restart_policy": "always"
+}

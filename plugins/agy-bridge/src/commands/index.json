@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "endpoint": "/botmux/commands/v1",
+  "commands": [
+    {
+      "name": "/agy",
+      "description": "查看并无缝续接本机 Antigravity 会话（/agy list [n] | use | send | status | detach）"
+    }
+  ]
+}

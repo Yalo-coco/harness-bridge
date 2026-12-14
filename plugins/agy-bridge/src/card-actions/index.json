@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "endpoint": "/botmux/card-actions/v1",
+  "actions": [
+    "agy-bridge.attach",
+    "agy-bridge.detach",
+    "agy-bridge.list",
+    "agy-bridge.refresh",
+    "agy-bridge.reply"
+  ],
+  "actionPrefixes": [
+    "agy-bridge."
+  ]
+}
