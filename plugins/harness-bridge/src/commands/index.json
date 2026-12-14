@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "endpoint": "/botmux/commands/v1",
+  "commands": [
+    {
+      "name": "/hb",
+      "description": "按 Bot 自动匹配并续接本机 Antigravity / Codex / DeepSeek Harness 会话（/hb list [n] | use | send | status | detach）"
+    }
+  ]
+}

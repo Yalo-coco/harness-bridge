@@ -1,0 +1,13 @@
+---
+name: harness-bridge
+description: Use when the user asks about bridging or continuing local Antigravity, Codex, or DeepSeek Harness sessions from Feishu via the unified /hb command.
+---
+
+# Harness Bridge (`harness-bridge`)
+
+Unified Botmux plugin that bridges local AI Harnesses (**Antigravity Desktop App**, **Codex**, and **DeepSeek Harness**) directly into Feishu with a single `/hb` command:
+
+- Automatically selects the default Harness driver based on the Bot's `cliId` in `~/.botmux/bots.json` (`antigravity`, `codex`, `dsh`).
+- `/hb list [n]` (or `/hb list [all|agy|codex|dsh] [n] [keyword]`): Lists recent local sessions as an interactive Card 2.0 with top driver filter pills and one-click attach buttons.
+- Once attached, normal messages in that Feishu thread/chat (or card inline input) are forwarded straight to the bound local session, with one-card-per-turn in-place PATCH updates and automatic freezing of older cards.
+- `/hb status` / `/hb send <text>` / `/hb detach`: Inspect driver status, send explicit prompts, or disconnect back to normal Bot conversation.

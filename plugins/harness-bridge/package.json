@@ -1,0 +1,34 @@
+{
+  "name": "@botmux-ai/plugin-harness-bridge",
+  "version": "0.2.0",
+  "description": "Unified Botmux plugin bridging local AI Harnesses (Antigravity, Codex, DeepSeek Harness) into Feishu with a single /hb command, auto harness selection by Bot cliId, multi-bot zero-config Feishu API, and one-card-per-turn in-place updates.",
+  "type": "module",
+  "scripts": {
+    "build": "node ./scripts/build.mjs",
+    "validate": "node ./scripts/validate.mjs",
+    "test": "npm run build && npm run validate",
+    "prepublishOnly": "npm test"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.0"
+  },
+  "files": [
+    "dist/"
+  ],
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
+  "license": "MIT",
+  "keywords": [
+    "botmux-plugin"
+  ],
+  "botmux": {
+    "schemaVersion": 1,
+    "service": {
+      "mode": "auto"
+    },
+    "id": "harness-bridge",
+    "displayName": "Harness Bridge"
+  }
+}

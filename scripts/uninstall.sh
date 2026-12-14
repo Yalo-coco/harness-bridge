@@ -7,7 +7,7 @@ SIDECAR_DEST="$HOME/.gemini/config/sidecars/botmux-agy-bridge"
 BOTMUX_DATA_DIR="${SESSION_DATA_DIR:-$HOME/.botmux/data}"
 BOTMUX_HOOKS="$BOTMUX_DATA_DIR/hooks.json"
 
-echo "==> [1/3] Remove agy-bridge hooks"
+echo "==> [1/3] Remove harness-bridge hooks"
 if [[ -f "$BOTMUX_HOOKS" ]]; then
   python3 - "$BOTMUX_HOOKS" <<'PY'
 import json, sys
@@ -24,9 +24,14 @@ if [[ -f "$AGY_HOOKS" ]]; then
 import json, sys
 p = sys.argv[1]
 data = json.load(open(p))
-if isinstance(data, dict) and "agy-bridge" in data:
-    del data["agy-bridge"]
-    open(p, "w").write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+if isinstance(data, dict):
+    changed = False
+    for k in ("harness-bridge", "agy-bridge"):
+        if k in data:
+            del data[k]
+            changed = True
+    if changed:
+        open(p, "w").write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 PY
 fi
 
@@ -44,8 +49,10 @@ fi
 rm -rf "$SIDECAR_DEST"
 
 echo "==> [3/3] Stop & uninstall Botmux plugin"
-botmux plugin service stop agy-bridge >/dev/null 2>&1 || true
-botmux plugin disable agy-bridge >/dev/null 2>&1 || true
-botmux plugin uninstall agy-bridge >/dev/null 2>&1 || true
+for pid in harness-bridge agy-bridge; do
+  botmux plugin service stop "$pid" >/dev/null 2>&1 || true
+  botmux plugin disable "$pid" >/dev/null 2>&1 || true
+  botmux plugin uninstall "$pid" --force >/dev/null 2>&1 || true
+done
 
-echo "✅ Uninstalled harness-bridge (agy-bridge)."
+echo "✅ Uninstalled harness-bridge."

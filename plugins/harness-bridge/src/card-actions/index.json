@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "endpoint": "/botmux/card-actions/v1",
+  "actions": [
+    "harness-bridge.attach",
+    "harness-bridge.detach",
+    "harness-bridge.list",
+    "harness-bridge.refresh",
+    "harness-bridge.reply"
+  ],
+  "actionPrefixes": [
+    "harness-bridge."
+  ]
+}
