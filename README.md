@@ -1,141 +1,169 @@
 # harness-bridge
 
-一个统一的 [Botmux](https://deepcoldy.github.io/botmux/plugins.html) 插件仓库：通过**唯一命令 `/hb`**，在飞书任意单聊 / 群聊 / 话题中直接浏览、一键续接并无缝多轮对话你本机运行的 AI Harness 会话。
+一个统一的 [Botmux](https://deepcoldy.github.io/botmux/plugins.html) 插件仓库：通过**唯一命令 `/hb`**，在飞书任意单聊、群聊或话题中直接浏览、一键续接并无缝多轮对话你本机运行的 AI Harness 会话。
 
-目前已内置三个驱动，并支持按 **Bot 当前绑定的 `cliId` 自动选择默认 Harness**：
+目前已内置三大 Harness 驱动，支持按 **Bot 当前绑定的 `cliId` 自动选择默认 Harness**，也可在卡片顶部随时一键跨 Harness 切换：
 
-| Harness | 缩写 | Bot `cliId` 自动映射 | 执行模式 | 依赖要求 |
+| Harness | 缩写 | 支持的会话来源 | 执行模式 | 本机依赖 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Antigravity Desktop App** | `agy` | `antigravity` / `agy` | Push（官方 Sidecar + `agentapi` + Stop Hook，直接驱动桌面 App 实况对话） | Antigravity Desktop App |
-| **Codex** | `codex` | `codex` / `codex-app` / `codex*` | Subprocess（读 `~/.codex/state_*.sqlite` + `codex exec resume --json`） | 本机已安装 `codex` CLI |
-| **DeepSeek Harness** | `dsh` | `dsh` / `deepseek` / `deepseek-harness` | DSH Desktop 侧桥（live 会话）+ Subprocess SDK fallback（读 `~/.dsh/storages/session_projcache/` + `dsh --profile sdk` JSON-RPC） | DeepSeek Harness Desktop（推荐）；或带 `sdk` profile 的 `dsh` CLI |
-| **其他 / 未识别 `cliId`** | `all` | 任意其他值 | 聚合全部已就绪的 Harness | — |
+| **Antigravity** | `agy` | Antigravity Desktop App 实况会话 | Push（官方 Sidecar `:19471` + `agentapi` + Stop Hook） | Antigravity Desktop App |
+| **Codex** | `codex` | **Codex CLI + Codex Desktop App + VS Code 扩展**（共用 `~/.codex/state_*.sqlite`） | Subprocess（读 `state_*.sqlite` + `codex exec resume --json`，自动透传原线程 `model` / `reasoning_effort`） | 本机已安装 `codex` CLI |
+| **DeepSeek Harness** | `dsh` | **DSH Desktop 已打开会话 + 历史会话** | Desktop 侧桥（live 会话）+ `dsh --profile sdk` JSON-RPC fallback | DeepSeek Harness Desktop（推荐）或带 `sdk` profile 的 `dsh` CLI |
+| **其他 / 未识别 `cliId`** | `all` | 聚合全部已就绪的 Harness | — | — |
 
 ---
 
 ## 核心特性
 
-1. **统一单一命令 `/hb`**：不管接入多少种 Harness，永远只需要记住 `/hb`。
-2. **按 Bot 自动匹配 Harness**：
-   - 在 `cliId: antigravity` 的机器人下发 `/hb list 5` → 默认展示 Antigravity 最近 5 条会话；
-   - 在 `cliId: codex` 的机器人下发 `/hb list 5` → 默认展示 Codex 最近 5 条会话；
-   - 在 `cliId: dsh` 的机器人下发 `/hb list 5` → 默认展示 DeepSeek Harness 最近 5 条会话；
-   - 列表卡片顶部始终提供 **`全部` / `AGY` / `Codex` / `DSH`** 切换按钮，随时跨 Harness 查看与续接。
-3. **默认对本机全部 Botmux 机器人零配置生效**：
-   - 插件直接读取 `~/.botmux/bots.json` 中每个机器人自身的 `larkAppId` / `larkAppSecret` / `larkDomain`，通过纯 Node 调用飞书 Open API 发送与 PATCH 卡片。
-   - **无需安装或配置 `lark-cli`**，无需按机器人逐个传参，新增机器人自动生效。
-4. **单轮一卡 + 原地更新（方案 A 交互体验）**：
-   - 绑定后，在该飞书话题直接发普通消息（或在卡片内输入框发送），自动转发到目标 Harness。
-   - 发送瞬间先发出 `🔵 处理中` 卡片并回显 `💬 你的提问`，执行期间原地 PATCH 耗时与阶段进度，完成后将**同一张卡片**原地 PATCH 为 `🟢 本轮回复`，并自动冻结上一张旧卡片，避免刷屏。
-   - 话题内发起或续接的回复，严格回复在当前话题内（兼容群聊话题与单聊话题）。
-5. **DSH Desktop live 续接**：
-   - 安装 `@harness-bridge/dsh-sidecar` 到 DSH Desktop profile 后，Desktop 进程内会启动只监听 `127.0.0.1` 的本地侧桥。
-   - 桌面端已经打开的 DSH 会话可在飞书直接续接，不需要先关闭桌面标签页；侧桥内部复用 Desktop 自己的 `sessionController`，不绕过 DSH 的单写者锁。
-   - 与 AGY 的 push + Sidecar + Stop Hook 模式一致：bridge 发送 prompt 后轮询 turn 状态，侧桥在本轮结束时回调 `/internal/dsh-stop` 收尾，DSH turn 的生命周期不绑在 bridge 的 HTTP 连接上。
-   - 未安装侧桥或 Desktop 未运行时，自动回落到 `dsh --profile sdk`，仍可续接未占用的历史会话。
+1. **统一单一命令 `/hb`**：无论接入多少种 Harness，飞书端永远只需要记住 `/hb`。
+2. **按 Bot 自动匹配默认 Harness**：
+   - `cliId: antigravity` / `agy` 的 Bot → `/hb` 默认列 Antigravity 会话；
+   - `cliId: codex` / `codex-app` / `codex*` 的 Bot → `/hb` 默认列 Codex（CLI + Desktop App）会话；
+   - `cliId: dsh` / `deepseek` / `deepseek-harness` 的 Bot → `/hb` 默认列 DeepSeek Harness 会话；
+   - 列表卡片顶部始终带 **`全部` / `AGY` / `Codex` / `DSH`** 切换按钮，可原地切换视图。
+3. **本机所有 Botmux 机器人零配置生效**：
+   - Host Service 直接读取 `~/.botmux/bots.json` 中每个机器人自身的 `larkAppId` / `larkAppSecret` / `larkDomain`，纯 Node 调用飞书 Open API 发送与 PATCH 卡片。
+   - **无需安装或配置 `lark-cli`**，无需按机器人逐个配置，新增 Bot 自动可用。
+4. **单轮一卡 + 原地更新（不刷屏）**：
+   - 绑定后，在该飞书话题直接发普通消息（或使用卡片内输入框），自动转发给目标 Harness。
+   - 发送瞬间弹出 `🔵 处理中` 卡片并回显 `💬 你的提问`；执行中原地 PATCH 耗时与阶段进展；完成后**同一张卡片**原地切换为 `🟢 本轮回复`（按代码块安全分段，不破坏 Markdown），并自动冻结上一张旧卡。
+   - 同一绑定的卡片 PATCH 严格串行化，防止轮询中间态覆盖终态回复。
+5. **桌面端 live 续接与单写者锁保护**：
+   - **Antigravity**：通过桌面端 Sidecar + Stop Hook 直接驱动正在运行的 App 对话。
+   - **DeepSeek Harness**：安装 `@harness-bridge/dsh-sidecar` 后，DSH Desktop 里已打开的会话显示为 `🟢 桌面已打开` / `🔵 桌面运行中`，可在飞书直接续聊，无需关闭桌面标签页；Desktop 未运行时自动回落到 `dsh --profile sdk` 续接未占用的历史会话。
+   - **Codex**：CLI 与 Desktop App 共用本地 SQLite 和 rollout 文件，均可列出并续接（底层由 `codex exec resume` 执行）。
 
 ---
 
-## 以一名 Botmux 用户为例：3 分钟快速安装
+## 使用方案（从安装到日常工作流）
 
-### 前置条件
+### 一、前置条件
 
-- 已安装并运行 **Botmux**（且 `~/.botmux/bots.json` 中至少配置了 1 个飞书机器人）。
-- 本机具备 `node`（v18+）、`npm`、`python3`。
-- 至少安装了一个目标 Harness：
-  - 使用 **Antigravity**：已打开 Antigravity Desktop App；
-  - 使用 **Codex**：`codex` 已在 `PATH` 中可用；
-  - 使用 **DeepSeek Harness**：已安装并运行 DeepSeek Harness Desktop；如需 Desktop 未运行时的 SDK fallback，再确保 `dsh` 在 `PATH` 中可用。
+1. 已安装并运行 **Botmux**（`~/.botmux/bots.json` 中至少配置了 1 个飞书机器人）。
+2. 本机已安装 `node`（v18+）、`npm`、`python3`。
+3. 至少具备以下目标 Harness 之一：
+   - **Antigravity**：打开 Antigravity Desktop App；
+   - **Codex**：确保 `codex` CLI 在 `PATH` 中可用（即使你平时主要用 Codex Desktop App，也需有 `codex` CLI 可执行文件供后台 `codex exec resume` 调用）；
+   - **DeepSeek Harness**：安装并运行 DeepSeek Harness Desktop（如需在 Desktop 关闭时也能续接，再确保 `dsh` CLI 在 `PATH` 中可用）。
 
-> 不需要安装 `lark-cli`，也不需要重启已在运行的 Botmux daemon 或 Antigravity Desktop App。
+> 无需安装 `lark-cli`，也无需重启正在运行的 Botmux daemon。
 
-### 步骤 1：克隆仓库
+### 二、一键安装
+
+#### 1. 克隆仓库
 
 ```bash
-git clone <your-repo-url> harness-bridge
+git clone https://github.com/Yalo-coco/harness-bridge.git
 cd harness-bridge
 ```
 
-### 步骤 2：一键安装（默认对全部机器人开启）
+#### 2. 执行安装脚本
 
 ```bash
+# 默认一键安装（对本机全部 Botmux 机器人开启，自动探测并安装 AGY / DSH 侧桥）
 ./scripts/install.sh
 ```
 
-脚本会自动完成以下 6 件事（并自动迁移清理旧版 `agy-bridge`）：
+脚本会自动完成以下 6 步（并自动清理迁移旧版 `agy-bridge`）：
+1. 安装依赖、打包并校验 `plugins/harness-bridge`（`npm test`）。
+2. 安装插件到 `~/.botmux/plugins/harness-bridge`，执行机器级 `botmux plugin enable harness-bridge` 并拉起 Host Service（`127.0.0.1:9361`）。
+3. 检测到 Antigravity 时，自动安装桌面端 Sidecar（`~/.gemini/config/sidecars/botmux-agy-bridge/`）与全局 Stop Hook（`~/.gemini/config/hooks.json`）。
+4. 检测到 DeepSeek Harness Desktop 且存在 `desktop` profile 时，自动安装 `sidecars/dsh` 插件（**首次安装或更新后需完全退出并重开一次 DSH Desktop 才会生效**）。
+5. 在 `~/.botmux/data/hooks.json` 注册 `prompt.submit` sync gate（按 `(larkAppId, chatId, anchor)` 精确匹配，未绑定话题毫秒级 `allow` 放行，不影响 Botmux 原生对话）。
+6. 执行实时健康检查并打印各驱动状态。
 
-1. 编译并校验 `plugins/harness-bridge`（`npm install && npm test`）。
-2. 安装插件到 `~/.botmux/plugins/harness-bridge`，执行 `botmux plugin enable harness-bridge`（机器级默认启用，**所有运行中的 Bot 立即生效，无需重启 daemon**）并启动 Host Service（`127.0.0.1:9361`）。
-3. 若本机安装了 Antigravity，自动安装并启用桌面 App Sidecar（`~/.gemini/config/sidecars/botmux-agy-bridge/`）与全局 `Stop` Hook（`~/.gemini/config/hooks.json`）。
-4. 若本机已安装 DeepSeek Harness Desktop 且有 `desktop` profile，自动把 `sidecars/dsh` 安装为 DSH profile 插件（需要完全退出并重开一次 DSH Desktop 才会加载）。
-5. 在 `~/.botmux/data/hooks.json` 中注册无过滤的 `prompt.submit` sync gate（按 `(larkAppId, chatId, anchor)` 精准隔离，未绑定话题直接毫秒级 `allow` 放行，不影响 Botmux 原生对话）。
-6. 输出 Host Service、Antigravity Sidecar、DSH Desktop Sidecar 与各驱动的实时健康检查结果。
-
-#### 可选安装参数
+#### 3. 按需选择安装参数
 
 ```bash
-# 本地开发模式（使用软链接安装，改完代码只需 npm run build && botmux plugin service restart harness-bridge）
+# 本地开发模式（软链接安装，改完源码只需 npm run build && botmux plugin service restart harness-bridge）
 ./scripts/install.sh --link
 
-# 只希望某个指定机器人拦截已绑定话题的普通消息（默认对全部机器人开放）
+# 仅对指定飞书机器人启用消息拦截（默认对全部机器人启用）
 ./scripts/install.sh --bot cli_xxxxxxxxxxxxxxxx
 
-# 机器上没装 Antigravity，仅使用 Codex / DeepSeek Harness
+# 没装 Antigravity，只用 Codex / DSH
 ./scripts/install.sh --no-agy-sidecar
 
-# 只安装 SDK fallback，不安装 DSH Desktop 侧桥
+# 不装 DSH Desktop 侧桥（仅用 SDK fallback）
 ./scripts/install.sh --no-dsh-sidecar
 
-# DSH 桌面端 profile 不是默认 desktop 时指定
+# 指定 DSH Desktop profile 名称（默认 desktop）
 ./scripts/install.sh --dsh-profile desktop
 
-# DSH Desktop CLI 不在默认位置时指定
+# DSH Desktop 内置 CLI 不在默认路径时手动指定
 DSH_DESKTOP_CLI="/path/to/runtime/cli/bin/dsh" ./scripts/install.sh
 ```
 
-### 步骤 3：验证安装状态
-
-运行安装脚本后，终端会打印健康检查，也可随时手动查看：
+#### 4. 验证安装结果
 
 ```bash
 curl -s http://127.0.0.1:9361/health | python3 -m json.tool
 ```
 
-预期输出中 `ok: true`，且 `drivers` 字段显示本机已安装的驱动状态（例如 `antigravity`、`codex`、`dsh` 各自的 `ok` 与版本/连接信息）。
+预期返回 `ok: true`，并在 `drivers` 中看到本机各驱动为 `ok: true` 及对应版本/侧桥状态。
 
 ---
 
-## 飞书使用指南
+### 三、飞书端日常使用方案
 
-### 常用命令
+#### 推荐工作流：一会话一话题
+
+为了互不干扰、同时跟进多个本地任务，推荐在飞书里按如下方式使用：
+
+1. **打开一个独立飞书话题**（在单聊或群聊里新发一条消息并在其下开话题，或在群里 `@你的机器人 /hb 5`）。
+2. **列出并选择本地会话**：
+   - 发 `/hb` 或 `/hb 5`：自动按当前机器人类型列出最近会话；
+   - 可点击卡片顶部 **`全部` / `AGY` / `Codex` / `DSH`** 按钮原地切换，或使用翻页与关键词筛选（如 `/hb list codex 8 api`）。
+3. **一键续接**：
+   - 点击目标会话右侧的 **续接** 按钮（或发送 `/hb use <编号>`）；
+   - 卡片立即变为绿色 **`✅ 已续接`**，附带折叠的最近一条历史回复与快捷输入框。
+4. **无缝多轮对话**：
+   - 绑定后，**直接在该飞书话题里发普通消息**（或在最新卡片的输入框提交）即可转发给本机 Harness；
+   - 执行过程中卡片原地更新耗时和阶段进度；完成后原地变为 **`🟢 本轮回复`**，旧卡片自动冻结。
+5. **用完切回原机器人**：
+   - 点击卡片上的 **断开续接** 按钮，或发送 `/hb detach`，该话题即刻恢复 Botmux 原生对话。
+
+#### 常用命令速查
 
 | 命令 | 说明 |
 | :--- | :--- |
 | `/hb` 或 `/hb list` | 按当前 Bot 的 `cliId` 列出默认 Harness 最近 8 条会话 |
-| `/hb list 5` | 列出默认 Harness 最近 5 条会话 |
+| `/hb 5` 或 `/hb list 5` | 列出默认 Harness 最近 5 条会话 |
 | `/hb list all 10` | 聚合列出所有 Harness 最近 10 条会话 |
 | `/hb list agy 5` | 指定查看 Antigravity 最近 5 条会话 |
-| `/hb list codex 5` | 指定查看 Codex 最近 5 条会话 |
+| `/hb list codex 5` | 指定查看 Codex（CLI + Desktop App）最近 5 条会话 |
 | `/hb list dsh 5` | 指定查看 DeepSeek Harness 最近 5 条会话 |
-| `/hb list 5 关键词` | 按标题或工作目录过滤会话 |
-| `/hb use 1` | 直接续接列表中的 `#1` 会话（也可直接点卡片上的 **续接** 按钮） |
-| `/hb send <消息>` | 手动向当前已绑定会话发送一条消息 |
-| `/hb status` | 查看当前话题绑定状态、当前 Bot 默认驱动与各驱动健康度 |
-| `/hb detach` | 解除当前话题绑定，恢复为 Botmux 普通对话 |
+| `/hb list 5 关键词` | 按标题、工作目录或会话 ID 过滤会话 |
+| `/hb use 1` | 按列表编号 `#1` 直接续接（也可填会话 ID 前缀） |
+| `/hb send <内容>` | 显式向已绑定会话发送内容（适合发 `/` 开头文本） |
+| `/hb status` | 查看全部驱动在线状态与当前话题绑定信息 |
+| `/hb detach` | 断开当前话题绑定，恢复原 Bot 对话 |
+| `/hb help` | 查看指令帮助 |
 
-> 建议：在飞书里为每个要续接的桌面/CLI 会话**单独开一个话题**（或对某条消息发起回复形成话题），在该话题下执行 `/hb list 5` 并点击 **续接**。这样多个本地会话可以并行挂在不同飞书话题里，互不干扰。
+#### 各 Harness 使用注意事项
 
-### 典型交互流程
+- **Antigravity (`agy`)**：
+  - 需保持 Antigravity Desktop App 运行；首次安装 Sidecar 后若 `/health` 显示离线，重启一次 Antigravity Desktop App 即可。
+- **Codex (`codex`)**：
+  - **CLI 与 Desktop App 创建的会话都支持列出与续接**，并自动沿用原线程的 `model` 与 `reasoning_effort`；
+  - 由于通过无头 `codex exec resume` 执行，若 Codex Desktop App 同时打开了该线程，建议避免两端同一时刻并发发送，飞书执行完后桌面端可能需要切换/刷新才能看到最新轮次。
+- **DeepSeek Harness (`dsh`)**：
+  - 安装 `sidecars/dsh` 并重启 DSH Desktop 后，桌面端已打开的会话标记为 `🟢 桌面已打开` / `🔵 桌面运行中`，可直接续接；
+  - 标记为 `🔒 占用中` 表示会话被其他外部进程占用（或侧桥未加载），需先关闭占用进程或重启 DSH Desktop；
+  - Desktop 未运行时自动走 `dsh --profile sdk` 续接未占用的历史会话。
 
-1. 在飞书发 `/hb list 5`（群里需 `@你的机器人 /hb list 5`）。
-2. 机器人自动识别自身 `cliId` 返回对应 Harness 的会话列表卡片；点击卡片顶部 **`全部` / `AGY` / `Codex` / `DSH`** 可原地切换视图。
-3. 点击某条会话右侧的 **续接** 按钮 → 弹出绿色 **`✅ 已续接`** 卡片，附带折叠的最近历史消息回顾和快捷输入框。
-4. 后续直接在该飞书话题里发普通消息（或在卡片内输入框提交）：
-   - 卡片先进入 **`🔵 处理中`** 并回显 **`💬 你的提问`**；
-   - 执行过程中原地刷新耗时与进度（Codex 实时展示步骤，Antigravity 由 Sidecar 唤醒桌面 App 实时运行）；
-   - 完成后原地更新为 **`🟢 本轮回复`**（超长内容自动按代码块安全分段，不破坏 Markdown）；
-   - 上一张旧卡片自动冻结，整个对话流清晰紧凑。
-5. 用完后点击 **断开续接** 或发送 `/hb detach`，该话题即刻恢复原 Botmux 对话。
+---
+
+### 四、环境变量配置（可选）
+
+| 环境变量 | 作用 | 默认值 |
+| :--- | :--- | :--- |
+| `PORT` / `BOTMUX_PLUGIN_HARNESS_BRIDGE_PORT` | Host Service 监听端口（仅绑定 `127.0.0.1`） | `9361` |
+| `AGY_BRIDGE_SIDECAR_URL` | Antigravity Sidecar 地址 | `http://127.0.0.1:19471` |
+| `HARNESS_BRIDGE_CODEX_BIN` | 指定 `codex` 可执行文件绝对路径 | 自动探测 `PATH` |
+| `HARNESS_BRIDGE_DSH_BIN` | 指定 `dsh` 可执行文件绝对路径 | 自动探测 `PATH` |
+| `HARNESS_BRIDGE_DSH_PROFILE` | DSH SDK fallback 使用的 profile | `sdk` |
+| `HARNESS_BRIDGE_DSH_PROVIDER` / `HARNESS_BRIDGE_DSH_MODEL` / `HARNESS_BRIDGE_DSH_REASONING_EFFORT` | 覆盖 DSH 会话默认的模型路由配置 | 读取会话 `projcache` |
 
 ---
 
@@ -156,7 +184,7 @@ Harness Bridge Host Service (127.0.0.1:9361)
    └── drivers/
         ├── antigravity.js   Push 模式 → Antigravity Sidecar (:19471) + agentapi + Stop Hook
         ├── codex.js         Subprocess 模式 → ~/.codex/state_*.sqlite + codex exec resume --json
-        └── dsh.js           DSH desktop sidecar（live）→ ~/.dsh/harness-bridge-sidecar.json；fallback → dsh --profile sdk
+        └── dsh.js           DSH Desktop 侧桥 (live) → ~/.dsh/harness-bridge-sidecar.json；fallback → dsh --profile sdk
 ```
 
 ---
@@ -215,39 +243,48 @@ harness-bridge/
 
 ## 扩展新的 Harness 驱动
 
-如需接入第四个 Harness（例如 Claude Code、OpenCode 等），只需两步：
+如需接入新的 Harness（例如 Claude Code、OpenCode 等），只需两步：
 
 1. 在 `plugins/harness-bridge/src/drivers/` 新建 `<name>.js`，导出标准驱动对象：
-   - `id`, `shortLabel`, `label`, `aliases`, `mode` (`'subprocess'` 或 `'push'`)
-   - `health()`
-   - `listSessions({ limit, query })`
-   - `getSessionDetail(sessionId)`
-   - `getRecentTurns(sessionId, maxTurns)`
-   - `runTurn({ sessionId, prompt, cwd, onProgress })`（subprocess 模式）或 `dispatch({ sessionId, prompt, ... })`（push 模式）
-2. 在 `plugins/harness-bridge/src/drivers/registry.js` 注册该驱动，并在 `src/core/bots-config.js` 的 `mapCliIdToDriver()` 增加 `cliId` 映射。
+   - 基础元信息：`id`, `shortLabel`, `displayName`, `aliases`, `mode`（`'subprocess'` 或 `'push'`）
+   - 查询接口：`health()`, `listSessions({ query })`, `getSession(sessionId)`, `getLastReply(sessionId)`
+   - 执行接口：`runTurn(sessionId, promptText, { workspace, onProgress, onComplete, onError, ... })`（subprocess 模式）或 `sendMessage(sessionId, content, { title })`（push 模式）
+2. 在 `plugins/harness-bridge/src/drivers/registry.js` 注册该驱动，并在 `plugins/harness-bridge/src/core/bots-config.js` 的 `resolveDefaultDriverForBot()` 映射表增加对应 `cliId`。
 
-**无需新增任何飞书斜杠命令**，`/hb` 与卡片顶部筛选会自动支持。
+**无需新增任何飞书斜杠命令**，`/hb` 与卡片顶部切换会自动生效。
 
 ---
 
-## 常见问题排查
+## 本地开发、更新与排查
+
+### 拉取更新 / 本地改完重新生效
+
+```bash
+# 非开发模式（copy 安装）：拉取代码后重跑安装脚本即可
+git pull
+./scripts/install.sh
+
+# 开发模式（--link 安装）：改完 src 后重新构建并重启 Host Service
+cd plugins/harness-bridge
+npm test
+botmux plugin service restart harness-bridge
+```
+
+### 常见问题排查
 
 - **点卡片按钮没反应**：
-  确认是用 `botmux plugin enable harness-bridge`（机器默认启用）而不是只针对单个 bot 启用，因为已在运行的 Botmux daemon 对 `card-actions` 会读取全局配置。重新执行 `./scripts/install.sh` 即可修复。
-- **Antigravity 驱动显示 `ok: false`**：
-  确认 Antigravity Desktop App 正在运行，并检查 `curl -s http://127.0.0.1:19471/health`。如果是首次安装 Sidecar 且仍未拉起，重启一次 Antigravity Desktop App 即可。
-- **Codex / DeepSeek Harness 显示 `ok: false`**：
-  检查 `which codex` / `which dsh` 是否在默认 `PATH`（`/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`）中，或通过环境变量 `HARNESS_BRIDGE_CODEX_BIN` / `HARNESS_BRIDGE_DSH_BIN` 指定绝对路径。
-- **DSH Desktop 侧桥（live 续接）**：
-  安装 `@harness-bridge/dsh-sidecar` 后，列表里由 DSH Desktop 打开的会话会显示 `🟢 桌面已打开` / `🔵 桌面运行中`，可以直接续接。侧桥使用 DSH Desktop 自己的 `sessionController` 提交 prompt，并通过只监听 `127.0.0.1` 的本地 HTTP 接口把进度和回复返回给 bridge；端口和 token 写在 `~/.dsh/harness-bridge-sidecar.json`（`0600`）。首次安装或更新插件后需要**完全退出并重新打开一次 DSH Desktop**。如果 Desktop 未运行，bridge 会自动回落到 `dsh --profile sdk` 继续处理未占用的历史会话。
+  确认使用的是机器级 `botmux plugin enable harness-bridge`（而非仅针对单个 bot 启用），重新执行 `./scripts/install.sh` 即可修复。
+- **Antigravity 显示 `ok: false`**：
+  确认 Antigravity Desktop App 正在运行并检查 `curl -s http://127.0.0.1:19471/health`；首次安装 Sidecar 后重启一次 Antigravity Desktop App。
+- **Codex / DSH 显示 `ok: false`**：
+  检查 `which codex` / `which dsh` 是否在默认 `PATH`（`/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`），或通过 `HARNESS_BRIDGE_CODEX_BIN` / `HARNESS_BRIDGE_DSH_BIN` 指定绝对路径。
 - **DSH 列表显示 `🔒 占用中`**：
-  表示该会话被 DSH Desktop 之外的其他进程占用（例如另一个 DSH SDK 进程），或者侧桥尚未加载。先关闭占用该会话的进程；若占用者是 DSH Desktop，请确认侧桥已安装并重启 Desktop。不要用绕过 session lock 的方式抢占会话，DSH 会拒绝第二个写入者。
-- **DSH 会话的模型/提供方无法识别**：
-  驱动优先读取会话 projcache 中 `modelSelection.lastUsed` 的 provider/model/reasoningEffort；如使用自定义 provider 或需要覆盖默认值，可设置 `HARNESS_BRIDGE_DSH_PROVIDER`、`HARNESS_BRIDGE_DSH_MODEL`（以及可选的 `HARNESS_BRIDGE_DSH_REASONING_EFFORT`）。
-- **查看 Host Service 日志**：
+  表示该会话被 DSH Desktop 之外的其他进程占用，或 DSH 侧桥尚未加载；关闭占用进程，或安装侧桥后**完全退出并重开一次 DSH Desktop**。
+- **查看 Host Service 运行状态与日志**：
   ```bash
   botmux plugin service status harness-bridge
-  tail -n 100 ~/.botmux/plugins/harness-bridge/service.log
+  tail -n 100 ~/.botmux/plugin-supervisor/logs/harness-bridge-out.log
+  tail -n 100 ~/.botmux/plugin-supervisor/logs/harness-bridge-err.log
   ```
 
 ---
@@ -258,4 +295,4 @@ harness-bridge/
 ./scripts/uninstall.sh
 ```
 
-会清理 Botmux 插件、`prompt.submit` Hook、Antigravity Sidecar 与 Stop Hook，不影响你本机已有的 Antigravity / Codex / DeepSeek Harness 会话数据。
+会清理 Botmux 插件、`prompt.submit` Hook、Antigravity Sidecar/Stop Hook 与 DSH Desktop 侧桥，**不会删除**本机已有的 Antigravity / Codex / DeepSeek Harness 会话数据。
