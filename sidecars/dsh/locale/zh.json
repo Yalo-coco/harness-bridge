@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Harness Bridge DSH 侧桥",
+    "description": "在 DeepSeek Harness Desktop 进程内提供本地接口，让飞书 Harness Bridge 可以直接续接桌面端已打开的 DSH 会话。"
+  }
+}

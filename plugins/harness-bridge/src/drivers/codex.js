@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -55,6 +55,15 @@ function cleanTitle(raw) {
     .trim();
 }
 
+function isInternalUserMessage(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return true;
+  if (/^#\s+AGENTS\.md\b/i.test(text)) return true;
+  return /^<(environment_context|user_instructions|heartbeat|subagent_notification|turn_aborted|permissions instructions|collaboration_mode|botmux_[a-z0-9_]+)>/i.test(
+    text
+  );
+}
+
 function isBotmuxManaged(row) {
   const blob = `${row.title || ''} ${row.first_user_message || ''} ${row.preview || ''}`;
   return blob.includes('<botmux_routing>') || blob.includes('<botmux_silent_schedule');
@@ -68,7 +77,7 @@ function queryThreads(whereClause = 'archived = 0', limit = 120) {
       return;
     }
     const sql = `
-      SELECT id, rollout_path, created_at, updated_at, updated_at_ms, cwd, title, first_user_message, preview, model, source, attached_thread_parent_id
+      SELECT id, rollout_path, created_at, updated_at, updated_at_ms, cwd, title, first_user_message, preview, model, source, attached_thread_parent_id, agent_path
       FROM threads
       WHERE ${whereClause}
       ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC
@@ -87,6 +96,28 @@ function queryThreads(whereClause = 'archived = 0', limit = 120) {
       }
     });
   });
+}
+
+function getThreadMetaSync(sessionId) {
+  const db = findLatestStateDb();
+  if (!db) return null;
+  const safeId = String(sessionId || '').replace(/'/g, "''");
+  const sql = `
+    SELECT id, cwd, model, reasoning_effort
+    FROM threads
+    WHERE id = '${safeId}'
+    LIMIT 1;
+  `;
+  try {
+    const stdout = execFileSync(resolveSqlite3(), ['-readonly', '-json', db, sql], {
+      timeout: 5000,
+      maxBuffer: 1024 * 1024,
+    }).toString();
+    const rows = JSON.parse(stdout || '[]');
+    return Array.isArray(rows) ? rows[0] || null : null;
+  } catch {
+    return null;
+  }
 }
 
 function extractTextFromContent(content) {
@@ -137,7 +168,7 @@ function readLastReplyFromRollout(rolloutPath) {
       }
       if (!lastUser && obj.type === 'response_item' && p.type === 'message' && p.role === 'user') {
         const txt = extractTextFromContent(p.content);
-        if (txt && !txt.startsWith('<environment_context>') && !txt.startsWith('# AGENTS.md')) {
+        if (txt && !isInternalUserMessage(txt)) {
           lastUser = txt;
         }
       }
@@ -186,7 +217,13 @@ export const codexDriver = {
   },
 
   async listSessions({ query = '' } = {}) {
-    const rows = await queryThreads('archived = 0', 150);
+    // Codex persists subagent threads as archived=0 with a JSON `source`
+    // (and usually an agent_path). They are internal threads, not user
+    // conversations, so exclude them before applying the result limit.
+    const rows = await queryThreads(
+      `archived = 0 AND COALESCE(instr(source, '"subagent"'), 0) = 0 AND agent_path IS NULL`,
+      150
+    );
     const q = String(query || '').trim().toLowerCase();
     const items = [];
     for (const r of rows) {
@@ -229,6 +266,9 @@ export const codexDriver = {
     const rows = await queryThreads(`id = '${safeId}'`, 1);
     const r = rows[0];
     if (!r) return { ok: false, online: true, error: 'codex_session_not_found' };
+    if (r.agent_path || String(r.source || '').includes('"subagent"')) {
+      return { ok: false, online: true, error: 'codex_session_not_user_facing' };
+    }
     const title =
       cleanTitle(r.title) ||
       cleanTitle(r.preview) ||
@@ -264,15 +304,26 @@ export const codexDriver = {
 
   runTurn(sessionId, promptText, { workspace = '', onProgress, onComplete, onError }) {
     const bin = resolveCodexBin();
-    const cwd = workspace && fs.existsSync(workspace) ? workspace : os.homedir();
+    const meta = getThreadMetaSync(sessionId);
+    const cwd =
+      workspace && fs.existsSync(workspace)
+        ? workspace
+        : meta?.cwd && fs.existsSync(meta.cwd)
+          ? meta.cwd
+          : os.homedir();
     const outFile = path.join(os.tmpdir(), `hb-codex-last-${process.pid}-${Date.now()}.txt`);
-    const args = ['exec', 'resume', '--skip-git-repo-check', '--json', '-o', outFile, sessionId, '-'];
+    const args = ['exec', 'resume', '--skip-git-repo-check', '--json', '-o', outFile];
+    if (meta?.model) args.push('-m', String(meta.model));
+    if (meta?.reasoning_effort) {
+      args.push('-c', `model_reasoning_effort=${JSON.stringify(String(meta.reasoning_effort))}`);
+    }
+    args.push(sessionId, '-');
 
     const child = spawn(bin, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: process.env });
     let stdoutBuf = '';
     let stderrBuf = '';
     let lastAgentMessage = '';
-    let modelName = '';
+    let modelName = meta?.model ? String(meta.model) : '';
     let finished = false;
 
     const cleanup = () => {
@@ -360,6 +411,10 @@ export const codexDriver = {
     child.stdin.end(String(promptText || ''));
     return {
       cancel: () => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        cleanup();
         try {
           child.kill('SIGTERM');
         } catch {}

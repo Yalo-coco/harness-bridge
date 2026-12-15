@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Harness Bridge DSH sidecar",
+    "description": "Lets the local Harness Bridge continue DeepSeek Harness Desktop sessions from Feishu while DSH Desktop owns them."
+  }
+}

@@ -1,0 +1,3 @@
+- insert:
+    - id: harness-bridge-dsh-sidecar
+      name: '@harness-bridge/dsh-sidecar'

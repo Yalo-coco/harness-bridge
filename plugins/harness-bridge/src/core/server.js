@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import http from 'node:http';
 import { getBotConfig, resolveDefaultDriverForBot } from './bots-config.js';
 import {
@@ -31,6 +32,21 @@ const store = new BridgeStore();
 const activeWatchers = new Map(); // sessionRef -> { timer, startedAt, baselineWatermark }
 const activeSubprocessRuns = new Map(); // bindingKey -> { cancel, heartbeatTimer }
 const inFlightDeliveries = new Set(); // sessionRef lock
+const cardPatchQueues = new Map(); // bindingKey -> Promise tail
+
+function enqueueCardPatch(queueKey, task) {
+  const key = String(queueKey || '');
+  if (!key) return Promise.resolve().then(task);
+  const prev = cardPatchQueues.get(key) || Promise.resolve();
+  const next = prev.catch(() => {}).then(task);
+  const tail = next.finally(() => {
+    if (cardPatchQueues.get(key) === tail) {
+      cardPatchQueues.delete(key);
+    }
+  });
+  cardPatchQueues.set(key, tail);
+  return next;
+}
 
 function log(...args) {
   console.log(new Date().toISOString(), '[harness-bridge]', ...args);
@@ -157,125 +173,175 @@ async function freezePreviousCard(binding, skipMessageId = '') {
 }
 
 async function finalizeTurnCardOnBinding(binding, { replyText, model = '', createdAt = '', terminationReason = '' }) {
-  const num = store.ensureNum(binding.driverId, binding.sessionId);
-  const turn = binding.activeTurn || null;
-  const promptText = (turn?.promptText || '').trim();
-  const elapsedSec = turn?.startedAt ? Math.max(1, Math.round((Date.now() - turn.startedAt) / 1000)) : null;
+  const initialTurn = binding.activeTurn || null;
+  const turnRunId = initialTurn?.runId || '';
+  const fallbackPromptText = (initialTurn?.promptText || '').trim();
 
-  const cards = buildReplyPushCards({
-    binding,
-    num,
-    promptText,
-    replyText,
-    model,
-    createdAt: createdAt || new Date().toISOString(),
-    elapsedSec,
-    terminationReason,
-    frozen: false,
-  });
-
-  let lastCardMessageId = '';
-  const results = [];
-
-  if (turn?.cardMessageId) {
-    const p0 = await patchFeishuCard({
-      larkAppId: binding.larkAppId,
-      messageId: turn.cardMessageId,
-      card: cards[0],
-    });
-    if (p0.ok) {
-      lastCardMessageId = turn.cardMessageId;
-      results.push(true);
-    } else {
-      log('patch finalize failed, falling back to sendFeishuCard:', p0.error);
-      const s0 = await sendFeishuCard({
-        larkAppId: binding.larkAppId,
-        chatId: binding.chatId,
-        anchor: binding.anchor,
-        card: cards[0],
-      });
-      if (s0.ok) lastCardMessageId = s0.messageId;
-      results.push(s0.ok);
+  return enqueueCardPatch(binding.bindingKey, async () => {
+    const current = store.getBinding(binding.bindingKey);
+    if (!current) return false;
+    // A newer turn may have started while this turn was waiting to finalize.
+    if (turnRunId && current.lastTurnRunId && current.lastTurnRunId !== turnRunId) {
+      return false;
     }
-    for (let i = 1; i < cards.length; i++) {
-      const si = await sendFeishuCard({
-        larkAppId: binding.larkAppId,
-        chatId: binding.chatId,
-        anchor: binding.anchor,
-        card: cards[i],
-      });
-      if (si.ok) lastCardMessageId = si.messageId;
-      results.push(si.ok);
-    }
-  } else {
-    await freezePreviousCard(binding);
-    for (let i = 0; i < cards.length; i++) {
-      const si = await sendFeishuCard({
-        larkAppId: binding.larkAppId,
-        chatId: binding.chatId,
-        anchor: binding.anchor,
-        card: cards[i],
-      });
-      if (si.ok) lastCardMessageId = si.messageId;
-      results.push(si.ok);
-    }
-  }
 
-  binding.activeTurn = null;
-  if (lastCardMessageId) {
-    binding.lastInteractiveCard = {
-      messageId: lastCardMessageId,
-      kind: 'reply',
-      title: binding.title,
-      workspaceName: binding.workspaceName,
+    const turn =
+      current.activeTurn && (!turnRunId || current.activeTurn.runId === turnRunId)
+        ? current.activeTurn
+        : initialTurn;
+    const num = store.ensureNum(current.driverId, current.sessionId);
+    const promptText = (turn?.promptText || fallbackPromptText || '').trim();
+    const elapsedSec = turn?.startedAt ? Math.max(1, Math.round((Date.now() - turn.startedAt) / 1000)) : null;
+
+    const cards = buildReplyPushCards({
+      binding: current,
+      num,
       promptText,
       replyText,
       model,
       createdAt: createdAt || new Date().toISOString(),
       elapsedSec,
       terminationReason,
-    };
-  }
-  store.setBinding(binding);
-  return results.some(Boolean);
+      frozen: false,
+    });
+
+    let lastCardMessageId = '';
+    const results = [];
+
+    if (turn?.cardMessageId) {
+      const p0 = await patchFeishuCard({
+        larkAppId: current.larkAppId,
+        messageId: turn.cardMessageId,
+        card: cards[0],
+      });
+      if (p0.ok) {
+        lastCardMessageId = turn.cardMessageId;
+        results.push(true);
+      } else {
+        log('patch finalize failed, falling back to sendFeishuCard:', p0.error);
+        const s0 = await sendFeishuCard({
+          larkAppId: current.larkAppId,
+          chatId: current.chatId,
+          anchor: current.anchor,
+          card: cards[0],
+        });
+        if (!s0.ok) log('sendFeishuCard finalize failed:', s0.error);
+        if (s0.ok) lastCardMessageId = s0.messageId;
+        results.push(s0.ok);
+      }
+      for (let i = 1; i < cards.length; i++) {
+        const si = await sendFeishuCard({
+          larkAppId: current.larkAppId,
+          chatId: current.chatId,
+          anchor: current.anchor,
+          card: cards[i],
+        });
+        if (!si.ok) log('sendFeishuCard finalize segment failed:', si.error);
+        if (si.ok) lastCardMessageId = si.messageId;
+        results.push(si.ok);
+      }
+    } else {
+      await freezePreviousCard(current);
+      for (let i = 0; i < cards.length; i++) {
+        const si = await sendFeishuCard({
+          larkAppId: current.larkAppId,
+          chatId: current.chatId,
+          anchor: current.anchor,
+          card: cards[i],
+        });
+        if (!si.ok) log('sendFeishuCard finalize failed:', si.error);
+        if (si.ok) lastCardMessageId = si.messageId;
+        results.push(si.ok);
+      }
+    }
+
+    const latest = store.getBinding(current.bindingKey);
+    if (!latest) return results.some(Boolean);
+    // A newer turn may have started while this turn's card PATCH was in flight.
+    // Do not clear its activeTurn or replace its interactive card metadata.
+    if (turnRunId && latest.lastTurnRunId && latest.lastTurnRunId !== turnRunId) {
+      return results.some(Boolean);
+    }
+    latest.activeTurn = null;
+    if (lastCardMessageId) {
+      latest.lastInteractiveCard = {
+        messageId: lastCardMessageId,
+        kind: 'reply',
+        title: latest.title,
+        workspaceName: latest.workspaceName,
+        promptText,
+        replyText,
+        model,
+        createdAt: createdAt || new Date().toISOString(),
+        elapsedSec,
+        terminationReason,
+      };
+    }
+    store.setBinding(latest);
+    return results.some(Boolean);
+  });
 }
 
-async function patchPendingCardOnBinding(binding, { intermediateText, errorText = '' } = {}) {
-  const turn = binding.activeTurn;
-  if (!turn || !turn.cardMessageId) return;
-  const elapsedSec = Math.max(1, Math.round((Date.now() - (turn.startedAt || Date.now())) / 1000));
-  if (intermediateText !== undefined) {
-    turn.intermediateText = intermediateText;
-  }
-  turn.lastPatchAt = Date.now();
-  store.setBinding(binding);
+async function patchPendingCardOnBinding(
+  binding,
+  { intermediateText, errorText = '', lastPatchedWatermark } = {}
+) {
+  const initialTurn = binding?.activeTurn;
+  if (!initialTurn || !initialTurn.cardMessageId) return false;
+  const expectedRunId = initialTurn.runId || '';
+  const expectedCardMessageId = initialTurn.cardMessageId;
+  const isError = Boolean(errorText);
+  const ref = makeSessionRef(binding.driverId, binding.sessionId);
 
-  const num = store.ensureNum(binding.driverId, binding.sessionId);
-  const pendingCard = buildPendingTurnCard({
-    binding,
-    num,
-    promptText: turn.promptText || '',
-    elapsedSec,
-    intermediateText: turn.intermediateText || '',
-    errorText,
+  return enqueueCardPatch(binding.bindingKey, async () => {
+    const current = store.getBinding(binding.bindingKey);
+    const turn = current?.activeTurn;
+    if (!current || !turn || turn.cardMessageId !== expectedCardMessageId) return false;
+    if (expectedRunId && turn.runId !== expectedRunId) return false;
+    // Never overwrite a card once final delivery for this session is in flight.
+    if (!isError && inFlightDeliveries.has(ref)) return false;
+
+    const elapsedSec = Math.max(1, Math.round((Date.now() - (turn.startedAt || Date.now())) / 1000));
+    if (intermediateText !== undefined) {
+      turn.intermediateText = intermediateText;
+    }
+    if (lastPatchedWatermark !== undefined) {
+      turn.lastPatchedWatermark = lastPatchedWatermark;
+    }
+    turn.lastPatchAt = Date.now();
+    store.setBinding(current);
+
+    const num = store.ensureNum(current.driverId, current.sessionId);
+    const pendingCard = buildPendingTurnCard({
+      binding: current,
+      num,
+      promptText: turn.promptText || '',
+      elapsedSec,
+      intermediateText: turn.intermediateText || '',
+      errorText,
+    });
+    const r = await patchFeishuCard({
+      larkAppId: current.larkAppId,
+      messageId: expectedCardMessageId,
+      card: pendingCard,
+    });
+    if (!r.ok) {
+      log('patchPendingCardOnBinding failed:', r.error);
+    }
+    return r.ok;
   });
-  const r = await patchFeishuCard({
-    larkAppId: binding.larkAppId,
-    messageId: turn.cardMessageId,
-    card: pendingCard,
-  });
-  if (!r.ok) {
-    log('patchPendingCardOnBinding failed:', r.error);
-  }
 }
 
 // --- Push/Poll helpers for Antigravity driver ---
 
 async function patchIntermediateProgressAgy(sessionId, { transcriptPath = '' } = {}) {
+  const ref = makeSessionRef('antigravity', sessionId);
+  if (inFlightDeliveries.has(ref)) return;
   const driver = getDriver('antigravity');
   const bindings = store.findBindingsBySession('antigravity', sessionId);
   if (!bindings.length || !driver) return;
   const lastReply = await driver.getLastReply(sessionId, transcriptPath);
+  if (inFlightDeliveries.has(ref)) return;
 
   for (const binding of bindings) {
     const turn = binding.activeTurn;
@@ -290,9 +356,10 @@ async function patchIntermediateProgressAgy(sessionId, { transcriptPath = '' } =
     if (!hasNewIntermediate && !timeForHeartbeat) continue;
 
     if (hasNewIntermediate) {
-      turn.lastPatchedWatermark = lastReply.watermark;
-      store.setWatermark('antigravity', sessionId, lastReply.watermark);
-      await patchPendingCardOnBinding(binding, { intermediateText: lastReply.content });
+      await patchPendingCardOnBinding(binding, {
+        intermediateText: lastReply.content,
+        lastPatchedWatermark: lastReply.watermark,
+      });
     } else {
       await patchPendingCardOnBinding(binding, {});
     }
@@ -306,18 +373,19 @@ async function deliverAgyReplyIfNew(sessionId, { transcriptPath = '', terminatio
   const bindings = store.findBindingsBySession('antigravity', sessionId);
   if (!bindings.length || !driver) return { delivered: false, reason: 'no_binding' };
 
-  const lastReply = await driver.getLastReply(sessionId, transcriptPath);
-  if (!lastReply.found) return { delivered: false, reason: 'no_reply_found' };
-
-  const alreadyDelivered = store.getWatermark('antigravity', sessionId);
-  const hasActivePendingCard = bindings.some((b) => Boolean(b.activeTurn?.cardMessageId));
-
-  if (!force && lastReply.watermark <= alreadyDelivered && !hasActivePendingCard) {
-    return { delivered: false, reason: 'already_delivered', watermark: lastReply.watermark };
-  }
-
   inFlightDeliveries.add(ref);
   try {
+    const lastReply = await driver.getLastReply(sessionId, transcriptPath);
+    if (!lastReply.found) return { delivered: false, reason: 'no_reply_found' };
+
+    const alreadyDelivered = store.getWatermark('antigravity', sessionId);
+    const hasActivePendingCard = bindings.some((b) => Boolean(b.activeTurn?.cardMessageId));
+
+    if (!force && lastReply.watermark <= alreadyDelivered && !hasActivePendingCard) {
+      return { delivered: false, reason: 'already_delivered', watermark: lastReply.watermark };
+    }
+
+    stopWatch('antigravity', sessionId);
     store.setWatermark('antigravity', sessionId, lastReply.watermark);
     const results = [];
     for (const binding of bindings) {
@@ -332,7 +400,6 @@ async function deliverAgyReplyIfNew(sessionId, { transcriptPath = '', terminatio
       });
       results.push(ok);
     }
-    stopWatch('antigravity', sessionId);
     return { delivered: results.some(Boolean), watermark: lastReply.watermark };
   } finally {
     inFlightDeliveries.delete(ref);
@@ -399,10 +466,10 @@ function stopSubprocessRun(bindingKey) {
   const existing = activeSubprocessRuns.get(bindingKey);
   if (existing) {
     if (existing.heartbeatTimer) clearInterval(existing.heartbeatTimer);
+    activeSubprocessRuns.delete(bindingKey);
     try {
       existing.cancel?.();
     } catch {}
-    activeSubprocessRuns.delete(bindingKey);
   }
 }
 
@@ -417,6 +484,12 @@ async function attachBinding({ driverId, sessionId, chatContext, larkAppId, owne
     return { ok: false, error: sessRes.error || `未找到该 ${driver.displayName} 会话` };
   }
   const session = sessRes.session;
+  if (session.locked && !session.live) {
+    return {
+      ok: false,
+      error: `${driver.displayName} 会话正被 DSH Desktop 或其他进程占用，请先关闭对应会话后再续接。`,
+    };
+  }
   const num = store.ensureNum(driver.id, session.id);
   const bindingKey = computeBindingKey({ larkAppId, ...chatContext });
   const lastReply = await driver.getLastReply(session.id);
@@ -504,9 +577,13 @@ async function beginTurnOnBinding(binding, text, { senderLabel = '飞书', inlin
     anchor: binding.anchor,
     card: pendingCard,
   });
+  if (!sent.ok) log('sendFeishuCard pending turn failed:', sent.error);
 
   const startedAt = Date.now();
+  const runId = randomUUID();
+  binding.lastTurnRunId = runId;
   binding.activeTurn = {
+    runId,
     cardMessageId: sent.ok ? sent.messageId : '',
     promptText: text,
     startedAt,
@@ -540,7 +617,7 @@ async function beginTurnOnBinding(binding, text, { senderLabel = '飞书', inlin
 
   const heartbeatTimer = setInterval(() => {
     const current = store.getBinding(binding.bindingKey);
-    if (!current?.activeTurn) {
+    if (!current?.activeTurn || current.activeTurn.runId !== runId) {
       clearInterval(heartbeatTimer);
       return;
     }
@@ -551,19 +628,25 @@ async function beginTurnOnBinding(binding, text, { senderLabel = '飞书', inlin
 
   const handle = driver.runTurn(binding.sessionId, text, {
     workspace: binding.workspace,
+    runId,
+    callbackUrl: `http://127.0.0.1:${PORT}/internal/dsh-stop`,
+    callbackToken: INTERNAL_TOKEN,
     onProgress: (partialText) => {
       const now = Date.now();
       if (now - lastProgressPatch < 3000) return;
       lastProgressPatch = now;
       const current = store.getBinding(binding.bindingKey);
-      if (current?.activeTurn) {
+      if (current?.activeTurn?.runId === runId) {
         patchPendingCardOnBinding(current, { intermediateText: partialText }).catch(() => {});
       }
     },
     onComplete: async ({ content, model, createdAt }) => {
       clearInterval(heartbeatTimer);
-      activeSubprocessRuns.delete(binding.bindingKey);
-      const current = store.getBinding(binding.bindingKey) || binding;
+      if (activeSubprocessRuns.get(binding.bindingKey)?.runId === runId) {
+        activeSubprocessRuns.delete(binding.bindingKey);
+      }
+      const current = store.getBinding(binding.bindingKey);
+      if (!current || current.activeTurn?.runId !== runId) return;
       await finalizeTurnCardOnBinding(current, {
         replyText: content,
         model: model || driver.id,
@@ -572,15 +655,20 @@ async function beginTurnOnBinding(binding, text, { senderLabel = '飞书', inlin
     },
     onError: async (errMsg) => {
       clearInterval(heartbeatTimer);
-      activeSubprocessRuns.delete(binding.bindingKey);
-      const current = store.getBinding(binding.bindingKey) || binding;
+      if (activeSubprocessRuns.get(binding.bindingKey)?.runId === runId) {
+        activeSubprocessRuns.delete(binding.bindingKey);
+      }
+      const current = store.getBinding(binding.bindingKey);
+      if (!current || current.activeTurn?.runId !== runId) return;
       await patchPendingCardOnBinding(current, { errorText: errMsg });
-      current.activeTurn = null;
-      store.setBinding(current);
+      const latest = store.getBinding(binding.bindingKey);
+      if (!latest || latest.activeTurn?.runId !== runId) return;
+      latest.activeTurn = null;
+      store.setBinding(latest);
     },
   });
 
-  activeSubprocessRuns.set(binding.bindingKey, { cancel: handle?.cancel, heartbeatTimer });
+  activeSubprocessRuns.set(binding.bindingKey, { runId, cancel: handle?.cancel, heartbeatTimer });
   return { ok: true, cardMessageId: binding.activeTurn.cardMessageId };
 }
 
@@ -1071,6 +1159,47 @@ async function handleAgyStop(body) {
   return { ok: true, ...res };
 }
 
+async function handleDshStop(body) {
+  const sessionId = String(body?.sessionId || '').trim();
+  const runId = String(body?.runId || '').trim();
+  if (!sessionId || !runId) return { ok: false, ignored: true, reason: 'missing_ids' };
+
+  const bindings = store.findBindingsBySession('dsh', sessionId);
+  let delivered = 0;
+  for (const binding of bindings) {
+    if (!binding.activeTurn || binding.activeTurn.runId !== runId) continue;
+    const existing = activeSubprocessRuns.get(binding.bindingKey);
+    if (existing?.runId === runId) {
+      if (existing.heartbeatTimer) clearInterval(existing.heartbeatTimer);
+      activeSubprocessRuns.delete(binding.bindingKey);
+    }
+    if (body.type === 'done') {
+      await finalizeTurnCardOnBinding(binding, {
+        replyText:
+          String(body.content || '').trim() ||
+          '（DeepSeek Harness 已完成本轮执行，无额外文本输出）',
+        model: String(body.model || 'dsh'),
+        createdAt: new Date().toISOString(),
+      });
+      delivered += 1;
+    } else {
+      const error = body.error && typeof body.error === 'object' ? body.error : {};
+      const message = String(
+        error.message || body.message || 'DeepSeek Harness 执行失败'
+      );
+      await patchPendingCardOnBinding(binding, { errorText: message });
+      const latest = store.getBinding(binding.bindingKey);
+      if (latest?.activeTurn?.runId === runId) {
+        latest.activeTurn = null;
+        store.setBinding(latest);
+      }
+      delivered += 1;
+    }
+  }
+  if (!delivered) log('dsh-stop ignored (no active matching turn):', sessionId.slice(0, 12), runId.slice(0, 8));
+  return { ok: true, delivered, ignored: delivered === 0 };
+}
+
 const server = http.createServer(async (req, res) => {
   const send = (status, obj) => {
     const payload = JSON.stringify(obj);
@@ -1153,6 +1282,13 @@ const server = http.createServer(async (req, res) => {
       if (!isAuthorizedInternal(req)) return send(401, { ok: false, error: 'unauthorized' });
       const body = await readJson(req);
       const out = await handleAgyStop(body);
+      return send(200, out);
+    }
+
+    if (req.method === 'POST' && url.pathname === '/internal/dsh-stop') {
+      if (!isAuthorizedInternal(req)) return send(401, { ok: false, error: 'unauthorized' });
+      const body = await readJson(req);
+      const out = await handleDshStop(body);
       return send(200, out);
     }
 

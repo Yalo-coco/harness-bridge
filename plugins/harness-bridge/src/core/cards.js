@@ -193,6 +193,20 @@ export function buildSessionListCard({
     });
   }
 
+  if (items.some((item) => item.live)) {
+    elements.push({
+      tag: 'markdown',
+      content: '🟢 DSH Desktop 侧桥已连接，桌面端已打开的会话也可以直接从飞书续接。',
+    });
+  }
+
+  if (items.some((item) => item.locked && !item.live)) {
+    elements.push({
+      tag: 'markdown',
+      content: '🔒 标记为「占用中」的会话正被其他进程打开，需先关闭占用后再续接。',
+    });
+  }
+
   elements.push({ tag: 'hr' });
 
   if (!items.length) {
@@ -210,7 +224,18 @@ export function buildSessionListCard({
         currentBinding.driverId === item.driverId &&
         currentBinding.sessionId === item.id;
       const isRunning = item.runState === 'RUN_STATE_RUNNING';
-      const statusBadge = isRunning ? '🔵 运行中' : '🟢 空闲';
+      const isLocked = Boolean(item.locked);
+      const isLive = Boolean(item.live);
+      const isBlocked = isLocked && !isLive;
+      const statusBadge = isBlocked
+        ? '🔒 占用中'
+        : isLive
+          ? isRunning
+            ? '🔵 桌面运行中'
+            : '🟢 桌面已打开'
+          : isRunning
+            ? '🔵 运行中'
+            : '🟢 空闲';
       const timeStr = formatTimeCST(item.updateTime);
       const ws = item.workspaceName ? ` · \`${item.workspaceName}\`` : '';
       const shortId = item.id.slice(0, 8);
@@ -244,12 +269,12 @@ export function buildSessionListCard({
                 tag: 'button',
                 text: {
                   tag: 'plain_text',
-                  content: isCurrent ? '已续接' : '续接',
+                  content: isCurrent ? '已续接' : isBlocked ? '占用中' : '续接',
                 },
-                type: isCurrent ? 'default' : 'primary_filled',
+                type: isCurrent || isBlocked ? 'default' : 'primary_filled',
                 size: 'small',
                 width: 'fill',
-                disabled: Boolean(isCurrent),
+                disabled: Boolean(isCurrent || isBlocked),
                 behaviors: [
                   {
                     type: 'callback',
@@ -433,7 +458,18 @@ export function buildSessionListCard({
 
 export function buildAttachedCard({ binding, num, session, lastReply, statusNote = '', frozen = false }) {
   const isRunning = session?.runState === 'RUN_STATE_RUNNING';
-  const statusBadge = isRunning ? '🔵 运行中' : '🟢 空闲';
+  const isLocked = Boolean(session?.locked);
+  const isLive = Boolean(session?.live);
+  const isBlocked = isLocked && !isLive;
+  const statusBadge = isBlocked
+    ? '🔒 占用中'
+    : isLive
+      ? isRunning
+        ? '🔵 桌面运行中'
+        : '🟢 桌面已打开'
+      : isRunning
+        ? '🔵 运行中'
+        : '🟢 空闲';
   const ws = session?.workspaceName || binding.workspaceName || '';
   const shortId = binding.sessionId.slice(0, 8);
   const title = escapeMdTitle(truncateText(session?.title || binding.title, 60));

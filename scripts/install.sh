@@ -5,6 +5,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PLUGIN_DIR="$REPO_ROOT/plugins/harness-bridge"
 SIDECAR_SRC="$REPO_ROOT/sidecars/antigravity"
 SIDECAR_DEST="$HOME/.gemini/config/sidecars/botmux-agy-bridge"
+DSH_SIDECAR_SRC="$REPO_ROOT/sidecars/dsh"
+DSH_HOME_DIR="${DSH_HOME:-$HOME/.dsh}"
+DSH_PROFILE_NAME="${DSH_PROFILE_NAME:-desktop}"
 AGY_CONFIG="$HOME/.gemini/config/config.json"
 AGY_HOOKS="$HOME/.gemini/config/hooks.json"
 BOTMUX_DATA_DIR="${SESSION_DATA_DIR:-$HOME/.botmux/data}"
@@ -14,6 +17,7 @@ PLUGIN_HOME="$HOME/.botmux/plugins/harness-bridge"
 BOT_APP_ID=""
 INSTALL_MODE="copy" # copy (default for end users) or link (for local dev)
 SKIP_AGY_SIDECAR="false"
+SKIP_DSH_SIDECAR="false"
 
 usage() {
   cat <<'EOF'
@@ -25,6 +29,7 @@ Default behavior (no flags needed):
   - Auto-selects the default Harness per Bot based on `cliId` in ~/.botmux/bots.json
   - Uses pure Node Feishu Open API with each bot's credentials in ~/.botmux/bots.json (no lark-cli needed)
   - Installs Antigravity Desktop App Sidecar & Stop Hook if Antigravity is present
+  - Installs the DeepSeek Harness Desktop sidecar if DSH Desktop + its profile are present
   - Automatically migrates/removes legacy `agy-bridge` plugin & hooks if present
 
 Options:
@@ -32,6 +37,8 @@ Options:
                        (default: enabled for ALL bots in ~/.botmux/bots.json)
   --link               Install plugin with `botmux plugin install --link` (recommended for development)
   --no-agy-sidecar     Skip Antigravity Desktop App Sidecar & Stop Hook installation
+  --no-dsh-sidecar     Skip DeepSeek Harness Desktop sidecar installation
+  --dsh-profile <name> DSH profile to install the sidecar into (default: desktop)
   -h, --help           Show this help message
 EOF
 }
@@ -49,6 +56,18 @@ while [[ $# -gt 0 ]]; do
     --no-agy-sidecar)
       SKIP_AGY_SIDECAR="true"
       shift
+      ;;
+    --no-dsh-sidecar)
+      SKIP_DSH_SIDECAR="true"
+      shift
+      ;;
+    --dsh-profile)
+      DSH_PROFILE_NAME="${2:-}"
+      if [[ -z "$DSH_PROFILE_NAME" ]]; then
+        echo "--dsh-profile requires a profile name" >&2
+        exit 1
+      fi
+      shift 2
       ;;
     -h|--help)
       usage
@@ -76,7 +95,26 @@ need_bin python3
 
 NODE_BIN="$(command -v node)"
 
-echo "==> [1/5] Build & validate Botmux plugin (harness-bridge)"
+DSH_DESKTOP_CLI="${DSH_DESKTOP_CLI:-}"
+if [[ -z "$DSH_DESKTOP_CLI" ]]; then
+  for candidate in \
+    "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" \
+    "$HOME/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" \
+    "/opt/deepseek-harness/resources/runtime/cli/bin/dsh"; do
+    if [[ -x "$candidate" ]]; then
+      DSH_DESKTOP_CLI="$candidate"
+      break
+    fi
+  done
+fi
+if [[ -z "$DSH_DESKTOP_CLI" ]] && command -v dsh >/dev/null 2>&1; then
+  dsh_candidate="$(command -v dsh)"
+  if grep -q "dsh-desktop-host/lib/cli.js" "$dsh_candidate" 2>/dev/null; then
+    DSH_DESKTOP_CLI="$dsh_candidate"
+  fi
+fi
+
+echo "==> [1/6] Build & validate Botmux plugin (harness-bridge)"
 cd "$PLUGIN_DIR"
 if [[ -f package-lock.json ]]; then
   npm ci --silent
@@ -85,7 +123,7 @@ else
 fi
 npm test
 
-echo "==> [2/5] Migrate legacy agy-bridge (if installed) & install harness-bridge"
+echo "==> [2/6] Migrate legacy agy-bridge (if installed) & install harness-bridge"
 # Cleanly remove legacy agy-bridge to prevent port 9361 conflict or duplicate hooks
 if botmux plugin list 2>/dev/null | grep -q "agy-bridge"; then
   echo "    Detected legacy agy-bridge plugin — stopping & uninstalling..."
@@ -112,7 +150,7 @@ if [[ "$INSTALL_MODE" == "link" ]]; then
   HOOK_BASE="$PLUGIN_DIR/dist/hooks"
 fi
 
-echo "==> [3/5] Install Antigravity Desktop App Sidecar & Stop Hook (if applicable)"
+echo "==> [3/6] Install Antigravity Desktop App Sidecar & Stop Hook (if applicable)"
 if [[ "$SKIP_AGY_SIDECAR" == "true" ]]; then
   echo "    Skipped (--no-agy-sidecar)"
 elif [[ -d "$HOME/.gemini" || -d "/Applications/Antigravity.app" ]]; then
@@ -158,7 +196,36 @@ else
   echo "    Antigravity not detected (~/.gemini missing); skipping Sidecar."
 fi
 
-echo "==> [4/5] Configure Botmux prompt.submit Sync Gate"
+echo "==> [4/6] Install DeepSeek Harness Desktop sidecar (if applicable)"
+if [[ "$SKIP_DSH_SIDECAR" == "true" ]]; then
+  echo "    Skipped (--no-dsh-sidecar)"
+elif [[ ! -f "$DSH_HOME_DIR/profiles/$DSH_PROFILE_NAME/package.json" ]]; then
+  echo "    DSH profile '$DSH_PROFILE_NAME' not found under $DSH_HOME_DIR; skipping DSH sidecar."
+  echo "    Open DeepSeek Harness Desktop once to initialize its profile, then rerun this installer."
+elif [[ -z "$DSH_DESKTOP_CLI" ]]; then
+  echo "    DeepSeek Harness Desktop CLI was not found; skipping DSH sidecar."
+  echo "    Set DSH_DESKTOP_CLI=/path/to/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh and rerun."
+else
+  if [[ "$INSTALL_MODE" == "link" ]]; then
+    DSH_SIDECAR_INSTALL_PATH="$DSH_SIDECAR_SRC"
+  else
+    DSH_SIDECAR_INSTALL_PATH="$DSH_HOME_DIR/sidecars/harness-bridge-dsh-sidecar"
+    DSH_SIDECAR_TMP="${DSH_SIDECAR_INSTALL_PATH}.tmp.$$"
+    rm -rf "$DSH_SIDECAR_TMP"
+    mkdir -p "$DSH_SIDECAR_TMP"
+    cp -R "$DSH_SIDECAR_SRC/." "$DSH_SIDECAR_TMP/"
+    rm -rf "$DSH_SIDECAR_INSTALL_PATH"
+    mv "$DSH_SIDECAR_TMP" "$DSH_SIDECAR_INSTALL_PATH"
+  fi
+  if DSH_HOME="$DSH_HOME_DIR" "$DSH_DESKTOP_CLI" plugin --profile "$DSH_PROFILE_NAME" add "$DSH_SIDECAR_INSTALL_PATH"; then
+    echo "    Installed @harness-bridge/dsh-sidecar into DSH profile '$DSH_PROFILE_NAME'."
+    echo "    ⚠️  Quit and reopen DeepSeek Harness Desktop once to load the sidecar."
+  else
+    echo "    ⚠️ DSH sidecar installation failed; continuing with SDK-only DSH support." >&2
+  fi
+fi
+
+echo "==> [5/6] Configure Botmux prompt.submit Sync Gate"
 mkdir -p "$BOTMUX_DATA_DIR"
 if [[ -f "$BOTMUX_HOOKS" ]]; then
   cp -n "$BOTMUX_HOOKS" "${BOTMUX_HOOKS}.bak-pre-harness-bridge" || true
@@ -188,7 +255,7 @@ hooks.append(entry)
 open(p, "w").write(json.dumps(hooks, indent=2, ensure_ascii=False) + "\n")
 PY
 
-echo "==> [5/5] Health check"
+echo "==> [6/6] Health check"
 sleep 2
 SERVICE_HEALTH="$(curl -sS --max-time 3 http://127.0.0.1:9361/health || echo '{"ok":false}')"
 SIDECAR_HEALTH="$(curl -sS --max-time 3 http://127.0.0.1:19471/health || echo '{"ok":false}')"
@@ -197,8 +264,40 @@ echo "Plugin Host Service: $SERVICE_HEALTH"
 if [[ "$SKIP_AGY_SIDECAR" != "true" && ( -d "$HOME/.gemini" || -d "/Applications/Antigravity.app" ) ]]; then
   echo "Antigravity Sidecar: $SIDECAR_HEALTH"
 fi
+if [[ "$SKIP_DSH_SIDECAR" != "true" ]]; then
+  DSH_SIDECAR_STATE="$DSH_HOME_DIR/harness-bridge-sidecar.json"
+  if [[ -f "$DSH_SIDECAR_STATE" ]]; then
+    DSH_SIDECAR_HEALTH="$(python3 - "$DSH_SIDECAR_STATE" <<'PY'
+import json, os, sys, urllib.request
+try:
+    state = json.load(open(sys.argv[1]))
+    pid = state.get("pid")
+    if isinstance(pid, int) and pid > 0:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            print("stale state file (DSH Desktop is not running with the sidecar)")
+            raise SystemExit(0)
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{state['port']}/health",
+        headers={"x-harness-bridge-token": state["token"]},
+    )
+    data = json.load(urllib.request.urlopen(request, timeout=3))
+    print(f"ok (connected live sessions: {len(data.get('liveSessions', []))})")
+except Exception as exc:
+    print(f"configured but not reachable yet: {exc}")
+PY
+)"
+    echo "DSH Desktop Sidecar: $DSH_SIDECAR_HEALTH"
+  elif [[ -f "$DSH_HOME_DIR/profiles/$DSH_PROFILE_NAME/package.json" ]] && grep -q "@harness-bridge/dsh-sidecar" "$DSH_HOME_DIR/profiles/$DSH_PROFILE_NAME/package.json"; then
+    echo "DSH Desktop Sidecar: installed, waiting for DeepSeek Harness Desktop restart"
+  fi
+fi
 echo "prompt.submit scope: ${BOT_APP_ID:-<all bots in ~/.botmux/bots.json>}"
 echo ""
 echo "✅ Done! Send '/hb list 5' to ANY Botmux bot in Feishu."
 echo "   Each bot automatically defaults to its own Harness based on cliId in ~/.botmux/bots.json,"
 echo "   and you can switch between 全部 / AGY / Codex / DSH directly on the card."
+if [[ "$SKIP_DSH_SIDECAR" != "true" ]]; then
+  echo "   DSH Desktop sidecar: if it was just installed, quit and reopen DeepSeek Harness Desktop once."
+fi

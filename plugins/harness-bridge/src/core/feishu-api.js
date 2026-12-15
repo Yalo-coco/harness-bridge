@@ -85,9 +85,12 @@ async function feishuFetch(larkAppId, method, apiPath, body = undefined, timeout
 export async function sendFeishuCard({ larkAppId, chatId, anchor, card, idempotencyKey = '' }) {
   const uuid = idempotencyKey ? String(idempotencyKey).slice(0, 50) : undefined;
   const content = JSON.stringify(card);
+  // Botmux may pass the chat id as the chat-level anchor. Only a distinct
+  // thread/message anchor is valid for the reply-to-message endpoint.
+  const replyAnchor = anchor && String(anchor) !== String(chatId) ? String(anchor) : '';
   let res;
-  if (anchor) {
-    res = await feishuFetch(larkAppId, 'POST', `/open-apis/im/v1/messages/${encodeURIComponent(anchor)}/reply`, {
+  if (replyAnchor) {
+    res = await feishuFetch(larkAppId, 'POST', `/open-apis/im/v1/messages/${encodeURIComponent(replyAnchor)}/reply`, {
       msg_type: 'interactive',
       content,
       reply_in_thread: true,
