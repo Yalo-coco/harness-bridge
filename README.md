@@ -7,7 +7,7 @@
 | Harness | 缩写 | 支持的会话来源 | 执行模式 | 本机依赖 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Antigravity** | `agy` | Antigravity Desktop App 实况会话 | Push（官方 Sidecar `:19471` + `agentapi` + Stop Hook） | Antigravity Desktop App |
-| **Codex** | `codex` | **Codex CLI + Codex Desktop App + VS Code 扩展**（共用 `~/.codex/state_*.sqlite`） | Subprocess（读 `state_*.sqlite` + `codex exec resume --json`，自动透传原线程 `model` / `reasoning_effort`） | 本机已安装 `codex` CLI |
+| **Codex** | `codex` | **Codex CLI + Codex Desktop App + VS Code 扩展**（共用 `~/.codex/state_*.sqlite`） | 桌面已打开线程直走 `codex queue` + rollout 监听；空闲线程走 `codex exec resume --json`（自动透传原线程 `model` / `reasoning_effort`） | 本机已安装 `codex` CLI |
 | **DeepSeek Harness** | `dsh` | **DSH Desktop 已打开会话 + 历史会话** | Desktop 侧桥（live 会话）+ `dsh --profile sdk` JSON-RPC fallback | DeepSeek Harness Desktop（推荐）或带 `sdk` profile 的 `dsh` CLI |
 | **其他 / 未识别 `cliId`** | `all` | 聚合全部已就绪的 Harness | — | — |
 
@@ -40,14 +40,18 @@
 3. **本机所有 Botmux 机器人零配置生效**：
    - Host Service 直接读取 `~/.botmux/bots.json` 中每个机器人自身的 `larkAppId` / `larkAppSecret` / `larkDomain`，纯 Node 调用飞书 Open API 发送与 PATCH 卡片。
    - **无需安装或配置 `lark-cli`**，无需按机器人逐个配置，新增 Bot 自动可用。
-4. **单轮一卡 + 原地更新（不刷屏）**：
+4. **单轮一卡 + 执行过程实时可见（不刷屏）**：
    - 绑定后，在该飞书话题直接发普通消息（或使用卡片内输入框），自动转发给目标 Harness。
-   - 发送瞬间弹出 `🔵 处理中` 卡片并回显 `💬 你的提问`；执行中原地 PATCH 耗时与阶段进展；完成后**同一张卡片**原地切换为 `🟢 本轮回复`（按代码块安全分段，不破坏 Markdown），并自动冻结上一张旧卡。
+   - 发送瞬间弹出 `🔵 处理中` 卡片并回显 `💬 你的提问`；执行中按 `2.5s` 节流原地 PATCH 耗时、**最近 8 步工具调用 `🔧` / 思考 `💭` 轨迹**与最新阶段输出；完成后**同一张卡片**原地切换为 `🟢 本轮回复`（按代码块安全分段，不破坏 Markdown），并自动冻结上一张旧卡。
+   - 续接一个**本机正在运行中**的会话时（AGY / Codex / DSH 全支持），会自动在下方弹出并持续刷新 `🔵 处理中` 实时过程卡，跑完后原地转成最终回复卡。
    - 同一绑定的卡片 PATCH 严格串行化，防止轮询中间态覆盖终态回复。
-5. **桌面端 live 续接与单写者锁保护**：
-   - **Antigravity**：通过桌面端 Sidecar + Stop Hook 直接驱动正在运行的 App 对话。
-   - **DeepSeek Harness**：安装 `@harness-bridge/dsh-sidecar` 后，DSH Desktop 里已打开的会话显示为 `🟢 桌面已打开` / `🔵 桌面运行中`，可在飞书直接续聊，无需关闭桌面标签页；Desktop 未运行时自动回落到 `dsh --profile sdk` 续接未占用的历史会话。
-   - **Codex**：CLI 与 Desktop App 共用本地 SQLite 和 rollout 文件，均可列出并续接（底层由 `codex exec resume` 执行）。
+5. **多轮历史回复分页查看**：
+   - 已续接卡片与每轮回复卡片自带 **「📜 历史多轮」** 按钮，也支持直接发送 `/hb history [页码]`。
+   - 按时间倒序分页展示最近多轮提问与回复（每页 3 轮折叠面板，内置单卡体积安全截断，支持翻页与一键返回续接卡）。
+6. **桌面端 live 续接与单写者锁保护**：
+   - **Antigravity**：通过桌面端 Sidecar + Stop Hook 直接驱动正在运行的 App 对话，并解析 `transcript.jsonl` 中的工具调用与思考步骤。
+   - **Codex**：通过 `thread-writer-locks/*.lock` 非阻塞 `flock` + rollout 尾部事件准确区分 `🔵 桌面运行中` / `🟢 桌面已打开` / `🟢 空闲`；**桌面端已打开的会话自动走官方 `codex queue` 队列直连续聊**（无需关闭 Codex Desktop App），未占用会话自动走 `codex exec resume --json`。
+   - **DeepSeek Harness**：安装 `@harness-bridge/dsh-sidecar` 后，DSH Desktop 里已打开的会话显示为 `🟢 桌面已打开` / `🔵 桌面运行中`，可在飞书直接续聊并回传执行步骤；Desktop 未运行时自动回落到 `dsh --profile sdk` 续接未占用的历史会话。
 
 ---
 
@@ -56,7 +60,7 @@
 ### 一、前置条件
 
 1. 已安装并运行 **Botmux**（`~/.botmux/bots.json` 中至少配置了 1 个飞书机器人）。
-2. 本机已安装 `node`（v18+）、`npm`、`python3`。
+2. 本机已安装 `node`（v20+）、`npm`、`python3`、`sqlite3`（macOS 已内置）。
 3. 至少具备以下目标 Harness 之一：
    - **Antigravity**：打开 Antigravity Desktop App；
    - **Codex**：确保 `codex` CLI 在 `PATH` 中可用（即使你平时主要用 Codex Desktop App，也需有 `codex` CLI 可执行文件供后台 `codex exec resume` 调用）；
@@ -133,9 +137,10 @@ curl -s http://127.0.0.1:9361/health | python3 -m json.tool
 3. **一键续接**：
    - 点击目标会话右侧的 **续接** 按钮（或发送 `/hb use <编号>`）；
    - 卡片立即变为绿色 **`✅ 已续接`**，附带折叠的最近一条历史回复与快捷输入框。
-4. **无缝多轮对话**：
+4. **无缝多轮对话与实时过程观测**：
    - 绑定后，**直接在该飞书话题里发普通消息**（或在最新卡片的输入框提交）即可转发给本机 Harness；
-   - 执行过程中卡片原地更新耗时和阶段进度；完成后原地变为 **`🟢 本轮回复`**，旧卡片自动冻结。
+   - 执行过程中卡片原地更新耗时、工具调用/推理步骤与阶段输出；完成后原地变为 **`🟢 本轮回复`**，旧卡片自动冻结；
+   - 随时点击卡片上的 **「📜 历史多轮」**（或发 `/hb history`）即可分页翻看历史多轮问答。
 5. **用完切回原机器人**：
    - 点击卡片上的 **断开续接** 按钮，或发送 `/hb detach`，该话题即刻恢复 Botmux 原生对话。
 
@@ -151,6 +156,7 @@ curl -s http://127.0.0.1:9361/health | python3 -m json.tool
 | `/hb list dsh 5` | 指定查看 DeepSeek Harness 最近 5 条会话 |
 | `/hb list 5 关键词` | 按标题、工作目录或会话 ID 过滤会话 |
 | `/hb use 1` | 按列表编号 `#1` 直接续接（也可填会话 ID 前缀） |
+| `/hb history [页码]` | 分页查看当前已续接会话的历史多轮问答（默认第 1 页、每页 3 轮） |
 | `/hb send <内容>` | 显式向已绑定会话发送内容（适合发 `/` 开头文本） |
 | `/hb status` | 查看全部驱动在线状态与当前话题绑定信息 |
 | `/hb detach` | 断开当前话题绑定，恢复原 Bot 对话 |
@@ -162,7 +168,7 @@ curl -s http://127.0.0.1:9361/health | python3 -m json.tool
   - 需保持 Antigravity Desktop App 运行；首次安装 Sidecar 后若 `/health` 显示离线，重启一次 Antigravity Desktop App 即可。
 - **Codex (`codex`)**：
   - **CLI 与 Desktop App 创建的会话都支持列出与续接**，并自动沿用原线程的 `model` 与 `reasoning_effort`；
-  - 由于通过无头 `codex exec resume` 执行，若 Codex Desktop App 同时打开了该线程，建议避免两端同一时刻并发发送，飞书执行完后桌面端可能需要切换/刷新才能看到最新轮次。
+  - 若线程正被 Codex Desktop App / TUI 打开，会准确显示为 `🟢 桌面已打开` / `🔵 桌面运行中`，飞书发送消息自动经官方 `codex queue` 写入桌面端队列并监听 rollout 实时回传步骤与回复，无需关闭桌面端；空闲线程则自动走 `codex exec resume --json`。
 - **DeepSeek Harness (`dsh`)**：
   - 安装 `sidecars/dsh` 并重启 DSH Desktop 后，桌面端已打开的会话标记为 `🟢 桌面已打开` / `🔵 桌面运行中`，可直接续接；
   - 标记为 `🔒 占用中` 表示会话被其他外部进程占用（或侧桥未加载），需先关闭占用进程或重启 DSH Desktop；
@@ -196,11 +202,12 @@ Harness Bridge Host Service (127.0.0.1:9361)
    ├── core/bots-config.js   读取 ~/.botmux/bots.json (cliId → 默认驱动 & App 凭证)
    ├── core/feishu-api.js    纯 Node 飞书 Open API (按 larkAppId 缓存 tenant_access_token)
    ├── core/store.js         持久化会话编号 #N 与 thread:<appId>:<chatId>:<anchor> 绑定
-   ├── core/cards.js         Card 2.0 生成器 (顶部驱动切换 + 单轮一卡原地更新 + 历史冻结)
+   ├── core/cards.js         Card 2.0 生成器 (顶部驱动切换 + 单轮一卡原地更新 + 历史多轮分页 + 旧卡冻结)
+   ├── core/progress.js      统一执行过程格式化器 (最近 8 步工具/思考轨迹 + 最新输出截断)
    └── drivers/
-        ├── antigravity.js   Push 模式 → Antigravity Sidecar (:19471) + agentapi + Stop Hook
-        ├── codex.js         Subprocess 模式 → ~/.codex/state_*.sqlite + codex exec resume --json
-        └── dsh.js           DSH Desktop 侧桥 (live) → ~/.dsh/harness-bridge-sidecar.json；fallback → dsh --profile sdk
+        ├── antigravity.js   Push 模式 → Antigravity Sidecar (:19471) + agentapi + Stop Hook + transcript 过程/历史解析
+        ├── codex.js         队列/子进程双模 → ~/.codex/state_*.sqlite + flock 锁检测 + codex queue / exec resume + rollout 解析
+        └── dsh.js           DSH Desktop 侧桥 (live + 步骤上报) → ~/.dsh/harness-bridge-sidecar.json；fallback → dsh --profile sdk
 ```
 
 ---
@@ -239,6 +246,7 @@ harness-bridge/
             │   ├── bots-config.js
             │   ├── feishu-api.js
             │   ├── store.js
+            │   ├── progress.js
             │   ├── cards.js
             │   └── server.js
             ├── drivers/
@@ -263,7 +271,7 @@ harness-bridge/
 
 1. 在 `plugins/harness-bridge/src/drivers/` 新建 `<name>.js`，导出标准驱动对象：
    - 基础元信息：`id`, `shortLabel`, `displayName`, `aliases`, `mode`（`'subprocess'` 或 `'push'`）
-   - 查询接口：`health()`, `listSessions({ query })`, `getSession(sessionId)`, `getLastReply(sessionId)`
+   - 查询接口：`health()`, `listSessions({ query })`, `getSession(sessionId)`, `getLastReply(sessionId)`, `getRecentTurns(sessionId, { page, pageSize })`, `getLiveActivity(sessionId)`
    - 执行接口：`runTurn(sessionId, promptText, { workspace, onProgress, onComplete, onError, ... })`（subprocess 模式）或 `sendMessage(sessionId, content, { title })`（push 模式）
 2. 在 `plugins/harness-bridge/src/drivers/registry.js` 注册该驱动，并在 `plugins/harness-bridge/src/core/bots-config.js` 的 `resolveDefaultDriverForBot()` 映射表增加对应 `cliId`。
 

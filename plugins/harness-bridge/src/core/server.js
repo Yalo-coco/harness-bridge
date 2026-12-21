@@ -4,6 +4,7 @@ import { getBotConfig, resolveDefaultDriverForBot } from './bots-config.js';
 import {
   buildAttachedCard,
   buildDetachedCard,
+  buildHistoryCard,
   buildPendingTurnCard,
   buildReplyPushCards,
   buildSessionListCard,
@@ -332,33 +333,110 @@ async function patchPendingCardOnBinding(
   });
 }
 
-// --- Push/Poll helpers for Antigravity driver ---
+async function ensurePendingCardForWatchedTurn(
+  binding,
+  { promptText = '', intermediateText = '', baselineWatermark = -1 } = {}
+) {
+  return enqueueCardPatch(binding.bindingKey, async () => {
+    const current = store.getBinding(binding.bindingKey);
+    if (!current) return null;
+    if (current.activeTurn) return current.activeTurn;
+    if (activeSubprocessRuns.has(current.bindingKey)) return null;
 
-async function patchIntermediateProgressAgy(sessionId, { transcriptPath = '' } = {}) {
+    await freezePreviousCard(current);
+    const num = store.ensureNum(current.driverId, current.sessionId);
+    const pendingCard = buildPendingTurnCard({
+      binding: current,
+      num,
+      promptText,
+      elapsedSec: 1,
+      intermediateText,
+    });
+    const sent = await sendFeishuCard({
+      larkAppId: current.larkAppId,
+      chatId: current.chatId,
+      anchor: current.anchor,
+      card: pendingCard,
+    });
+    if (!sent.ok) {
+      log('ensurePendingCardForWatchedTurn send failed:', sent.error);
+      return null;
+    }
+
+    const latest = store.getBinding(current.bindingKey);
+    if (!latest || latest.activeTurn) return latest?.activeTurn || null;
+    const startedAt = Date.now();
+    const runId = randomUUID();
+    latest.lastTurnRunId = runId;
+    latest.activeTurn = {
+      runId,
+      cardMessageId: sent.messageId,
+      promptText: String(promptText || '').trim(),
+      startedAt,
+      baselineWatermark,
+      lastPatchedWatermark: -1,
+      lastPatchAt: startedAt,
+      intermediateText: String(intermediateText || '').trim(),
+      watched: true,
+    };
+    store.setBinding(latest);
+    return latest.activeTurn;
+  });
+}
+
+// --- Push/Poll helpers for Antigravity & Live-Watch drivers ---
+
+async function patchIntermediateProgressAgy(
+  sessionId,
+  { transcriptPath = '', ensureCard = false, baselineWatermark = -1 } = {}
+) {
   const ref = makeSessionRef('antigravity', sessionId);
   if (inFlightDeliveries.has(ref)) return;
   const driver = getDriver('antigravity');
   const bindings = store.findBindingsBySession('antigravity', sessionId);
   if (!bindings.length || !driver) return;
-  const lastReply = await driver.getLastReply(sessionId, transcriptPath);
-  if (inFlightDeliveries.has(ref)) return;
 
   for (const binding of bindings) {
-    const turn = binding.activeTurn;
-    if (!turn || !turn.cardMessageId) continue;
+    let turn = binding.activeTurn;
+    const effectiveBaseline = turn?.baselineWatermark ?? baselineWatermark;
+    const activity =
+      typeof driver.getLiveActivity === 'function'
+        ? await driver.getLiveActivity(sessionId, {
+            sinceWatermark: effectiveBaseline,
+            explicitTranscriptPath: transcriptPath,
+          })
+        : null;
+    if (inFlightDeliveries.has(ref)) return;
 
-    const hasNewIntermediate =
-      lastReply.found &&
-      lastReply.watermark > (turn.baselineWatermark ?? -1) &&
-      lastReply.watermark > (turn.lastPatchedWatermark ?? -1);
+    if (!turn) {
+      if (!ensureCard) continue;
+      turn = await ensurePendingCardForWatchedTurn(binding, {
+        promptText: activity?.promptText || '',
+        intermediateText: activity?.text || '',
+        baselineWatermark: effectiveBaseline,
+      });
+      continue;
+    }
+    if (!turn.cardMessageId) continue;
+
+    if (activity?.promptText && !turn.promptText) {
+      turn.promptText = activity.promptText;
+    }
+
+    const nextText = String(activity?.text || '').trim();
+    const nextWatermark = activity?.watermark ?? -1;
+    const hasNewIntermediate = Boolean(
+      nextText &&
+        (nextText !== (turn.intermediateText || '') || nextWatermark > (turn.lastPatchedWatermark ?? -1))
+    );
 
     const timeForHeartbeat = Date.now() - (turn.lastPatchAt || 0) >= 10000;
     if (!hasNewIntermediate && !timeForHeartbeat) continue;
 
     if (hasNewIntermediate) {
       await patchPendingCardOnBinding(binding, {
-        intermediateText: lastReply.content,
-        lastPatchedWatermark: lastReply.watermark,
+        intermediateText: nextText,
+        lastPatchedWatermark: nextWatermark,
       });
     } else {
       await patchPendingCardOnBinding(binding, {});
@@ -415,7 +493,7 @@ function stopWatch(driverId, sessionId) {
   }
 }
 
-function startWatchAgy(sessionId, baselineWatermark) {
+function startWatchAgy(sessionId, baselineWatermark, { ensureCard = false } = {}) {
   stopWatch('antigravity', sessionId);
   const ref = makeSessionRef('antigravity', sessionId);
   const driver = getDriver('antigravity');
@@ -441,7 +519,7 @@ function startWatchAgy(sessionId, baselineWatermark) {
       const runState = convRes?.session?.runState || '';
       if (runState === 'RUN_STATE_RUNNING') {
         sawRunning = true;
-        await patchIntermediateProgressAgy(sessionId);
+        await patchIntermediateProgressAgy(sessionId, { ensureCard, baselineWatermark });
         return;
       }
       const lastReply = await driver.getLastReply(sessionId);
@@ -450,10 +528,121 @@ function startWatchAgy(sessionId, baselineWatermark) {
         stopWatch('antigravity', sessionId);
         await deliverAgyReplyIfNew(sessionId);
       } else {
-        await patchIntermediateProgressAgy(sessionId);
+        await patchIntermediateProgressAgy(sessionId, { ensureCard: false, baselineWatermark });
       }
     } catch (e) {
       log('watch error:', e?.message || e);
+    } finally {
+      tickBusy = false;
+    }
+  }, 2500);
+
+  activeWatchers.set(ref, { timer, startedAt, baselineWatermark });
+}
+
+function startWatchLiveSession(driverId, sessionId, baselineWatermark) {
+  stopWatch(driverId, sessionId);
+  const ref = makeSessionRef(driverId, sessionId);
+  const driver = getDriver(driverId);
+  if (!driver || typeof driver.getLiveActivity !== 'function') return;
+
+  const startedAt = Date.now();
+  const maxDurationMs = 15 * 60 * 1000;
+  let sawRunning = false;
+  let tickBusy = false;
+
+  const timer = setInterval(async () => {
+    if (tickBusy) return;
+    tickBusy = true;
+    try {
+      if (Date.now() - startedAt > maxDurationMs) {
+        log('live watch timeout for', ref.slice(0, 24));
+        stopWatch(driverId, sessionId);
+        return;
+      }
+      const bindings = store.findBindingsBySession(driverId, sessionId);
+      if (!bindings.length) {
+        stopWatch(driverId, sessionId);
+        return;
+      }
+      const watchedBindings = bindings.filter((b) => !activeSubprocessRuns.has(b.bindingKey));
+      if (!watchedBindings.length) {
+        stopWatch(driverId, sessionId);
+        return;
+      }
+
+      const [sessRes, activity] = await Promise.all([
+        driver.getSession(sessionId),
+        driver.getLiveActivity(sessionId),
+      ]);
+      const isRunning = sessRes?.session?.runState === 'RUN_STATE_RUNNING' || Boolean(activity?.running);
+
+      if (isRunning) {
+        sawRunning = true;
+        for (const binding of watchedBindings) {
+          const fresh = store.getBinding(binding.bindingKey);
+          if (!fresh || activeSubprocessRuns.has(fresh.bindingKey)) continue;
+          if (!fresh.activeTurn) {
+            await ensurePendingCardForWatchedTurn(fresh, {
+              promptText: activity?.promptText || '',
+              intermediateText: activity?.text || '',
+              baselineWatermark,
+            });
+            continue;
+          }
+          if (!fresh.activeTurn.watched || !fresh.activeTurn.cardMessageId) continue;
+          if (activity?.promptText && !fresh.activeTurn.promptText) {
+            fresh.activeTurn.promptText = activity.promptText;
+          }
+          const nextText = String(activity?.text || '').trim();
+          const hasNew = Boolean(nextText && nextText !== (fresh.activeTurn.intermediateText || ''));
+          const heartbeat = Date.now() - (fresh.activeTurn.lastPatchAt || 0) >= 10000;
+          if (hasNew) {
+            await patchPendingCardOnBinding(fresh, { intermediateText: nextText });
+          } else if (heartbeat) {
+            await patchPendingCardOnBinding(fresh, {});
+          }
+        }
+        return;
+      }
+
+      // Session is now IDLE
+      const lastReply = await driver.getLastReply(sessionId);
+      const hasNewReply = Boolean(lastReply.found && lastReply.watermark > baselineWatermark);
+      if (hasNewReply || sawRunning) {
+        stopWatch(driverId, sessionId);
+        if (lastReply.found && lastReply.watermark >= 0) {
+          store.setWatermark(driverId, sessionId, lastReply.watermark);
+        }
+        for (const binding of watchedBindings) {
+          const fresh = store.getBinding(binding.bindingKey);
+          if (!fresh || activeSubprocessRuns.has(fresh.bindingKey)) continue;
+          if (!fresh.activeTurn?.watched && !hasNewReply) continue;
+          if (fresh.activeTurn && !fresh.activeTurn.promptText && lastReply.lastUserInput) {
+            fresh.activeTurn.promptText = lastReply.lastUserInput;
+          }
+          if (lastReply.found && lastReply.content) {
+            await finalizeTurnCardOnBinding(fresh, {
+              replyText: lastReply.content,
+              model: lastReply.model || driverId,
+              createdAt: lastReply.createdAt,
+            });
+          } else if (fresh.activeTurn?.watched) {
+            await finalizeTurnCardOnBinding(fresh, {
+              replyText: '（原会话本轮已结束，暂无新增文本回复）',
+              model: lastReply.model || driverId,
+              createdAt: new Date().toISOString(),
+            });
+          }
+        }
+        return;
+      }
+
+      if (Date.now() - startedAt > 10000) {
+        stopWatch(driverId, sessionId);
+      }
+    } catch (e) {
+      log('live watch error:', e?.message || e);
     } finally {
       tickBusy = false;
     }
@@ -466,6 +655,7 @@ function stopSubprocessRun(bindingKey) {
   const existing = activeSubprocessRuns.get(bindingKey);
   if (existing) {
     if (existing.heartbeatTimer) clearInterval(existing.heartbeatTimer);
+    if (existing.progressTimer) clearTimeout(existing.progressTimer);
     activeSubprocessRuns.delete(bindingKey);
     try {
       existing.cancel?.();
@@ -532,8 +722,12 @@ async function attachBinding({ driverId, sessionId, chatContext, larkAppId, owne
       : null,
   });
 
-  if (driver.id === 'antigravity' && session.runState === 'RUN_STATE_RUNNING') {
-    startWatchAgy(session.id, lastReply.watermark);
+  if (session.runState === 'RUN_STATE_RUNNING') {
+    if (driver.id === 'antigravity') {
+      startWatchAgy(session.id, lastReply.watermark, { ensureCard: true });
+    } else if (typeof driver.getLiveActivity === 'function') {
+      startWatchLiveSession(driver.id, session.id, lastReply.watermark);
+    }
   }
 
   const card = buildAttachedCard({
@@ -541,9 +735,11 @@ async function attachBinding({ driverId, sessionId, chatContext, larkAppId, owne
     num,
     session,
     lastReply,
-    statusNote: sessRes.online
-      ? ''
-      : `⚠️ ${driver.displayName} 当前离线，请确认对应本地服务或 CLI 可用。`,
+    statusNote: !sessRes.online
+      ? `⚠️ ${driver.displayName} 当前离线，请确认对应本地服务或 CLI 可用。`
+      : session.runState === 'RUN_STATE_RUNNING'
+        ? '🔵 检测到原会话正在运行，将在下方实时同步执行过程并在完成后更新回复。'
+        : '',
     frozen: false,
   });
 
@@ -612,13 +808,29 @@ async function beginTurnOnBinding(binding, text, { senderLabel = '飞书', inlin
   }
 
   // Subprocess-backed drivers (Codex, DeepSeek Harness)
+  stopWatch(binding.driverId, binding.sessionId);
   stopSubprocessRun(binding.bindingKey);
   let lastProgressPatch = 0;
+  let pendingProgressText = null;
+  let progressTimer = null;
+
+  const flushProgress = () => {
+    progressTimer = null;
+    if (pendingProgressText === null) return;
+    const textToPatch = pendingProgressText;
+    pendingProgressText = null;
+    lastProgressPatch = Date.now();
+    const current = store.getBinding(binding.bindingKey);
+    if (current?.activeTurn?.runId === runId) {
+      patchPendingCardOnBinding(current, { intermediateText: textToPatch }).catch(() => {});
+    }
+  };
 
   const heartbeatTimer = setInterval(() => {
     const current = store.getBinding(binding.bindingKey);
     if (!current?.activeTurn || current.activeTurn.runId !== runId) {
       clearInterval(heartbeatTimer);
+      if (progressTimer) clearTimeout(progressTimer);
       return;
     }
     if (Date.now() - (current.activeTurn.lastPatchAt || 0) >= 10000) {
@@ -632,16 +844,28 @@ async function beginTurnOnBinding(binding, text, { senderLabel = '飞书', inlin
     callbackUrl: `http://127.0.0.1:${PORT}/internal/dsh-stop`,
     callbackToken: INTERNAL_TOKEN,
     onProgress: (partialText) => {
-      const now = Date.now();
-      if (now - lastProgressPatch < 3000) return;
-      lastProgressPatch = now;
-      const current = store.getBinding(binding.bindingKey);
-      if (current?.activeTurn?.runId === runId) {
-        patchPendingCardOnBinding(current, { intermediateText: partialText }).catch(() => {});
+      pendingProgressText = partialText;
+      const elapsed = Date.now() - lastProgressPatch;
+      if (elapsed >= 2500) {
+        if (progressTimer) {
+          clearTimeout(progressTimer);
+          progressTimer = null;
+        }
+        flushProgress();
+      } else if (!progressTimer) {
+        progressTimer = setTimeout(flushProgress, Math.max(200, 2500 - elapsed));
+        progressTimer.unref?.();
+        const activeRun = activeSubprocessRuns.get(binding.bindingKey);
+        if (activeRun && activeRun.runId === runId) activeRun.progressTimer = progressTimer;
       }
     },
     onComplete: async ({ content, model, createdAt }) => {
       clearInterval(heartbeatTimer);
+      if (progressTimer) {
+        clearTimeout(progressTimer);
+        progressTimer = null;
+      }
+      pendingProgressText = null;
       if (activeSubprocessRuns.get(binding.bindingKey)?.runId === runId) {
         activeSubprocessRuns.delete(binding.bindingKey);
       }
@@ -655,6 +879,11 @@ async function beginTurnOnBinding(binding, text, { senderLabel = '飞书', inlin
     },
     onError: async (errMsg) => {
       clearInterval(heartbeatTimer);
+      if (progressTimer) {
+        clearTimeout(progressTimer);
+        progressTimer = null;
+      }
+      pendingProgressText = null;
       if (activeSubprocessRuns.get(binding.bindingKey)?.runId === runId) {
         activeSubprocessRuns.delete(binding.bindingKey);
       }
@@ -668,7 +897,7 @@ async function beginTurnOnBinding(binding, text, { senderLabel = '飞书', inlin
     },
   });
 
-  activeSubprocessRuns.set(binding.bindingKey, { runId, cancel: handle?.cancel, heartbeatTimer });
+  activeSubprocessRuns.set(binding.bindingKey, { runId, cancel: handle?.cancel, heartbeatTimer, progressTimer });
   return { ok: true, cardMessageId: binding.activeTurn.cardMessageId };
 }
 
@@ -823,6 +1052,24 @@ async function handleCommand(body) {
     return { schemaVersion: 1, reply: { card } };
   }
 
+  if (sub === 'history' || sub === 'h') {
+    if (!currentBinding) {
+      return { schemaVersion: 1, reply: { text: '当前飞书话题尚未续接本机会话。请先发 `/hb list 5` 选择后再查看历史多轮。' } };
+    }
+    const driver = getDriver(currentBinding.driverId);
+    if (!driver || typeof driver.getRecentTurns !== 'function') {
+      return { schemaVersion: 1, reply: { text: `当前驱动 ${currentBinding.driverId} 暂不支持多轮历史查询。` } };
+    }
+    const page = /^\d+$/.test(rest) ? Math.max(1, Number(rest)) : 1;
+    const historyResult = await driver.getRecentTurns(currentBinding.sessionId, { page, pageSize: 3 });
+    const card = buildHistoryCard({
+      binding: currentBinding,
+      num: store.ensureNum(currentBinding.driverId, currentBinding.sessionId),
+      historyResult,
+    });
+    return { schemaVersion: 1, reply: { card } };
+  }
+
   if (sub === 'send' || sub === 's') {
     if (!currentBinding) {
       return { schemaVersion: 1, reply: { text: '当前飞书话题尚未续接本机会话。请先发 `/hb list 5` 选择。' } };
@@ -846,7 +1093,8 @@ async function handleCommand(body) {
           '- `/hb list [n]` 或 `/hb 5`：列出本 Bot 对应 Harness 的近 n 条本机会话，卡片顶部可一键切换 `全部 | AGY | Codex | DSH`',
           '- `/hb list [all|agy|codex|dsh] [n] [关键词]`：指定驱动或关键词筛选',
           '- `/hb use <编号>`：按编号续接并查看历史回顾',
-          '- 绑定后**直接在本话题发消息**或用最新卡片输入框提交，每轮生成 1 张问答卡（回显提问、原地更新进度与结果，旧卡自动冻结）',
+          '- 绑定后**直接在本话题发消息**或用最新卡片输入框提交，每轮生成 1 张问答卡（回显提问、实时显示工具调用/推理执行过程并在完成后更新结果，旧卡自动冻结）',
+          '- `/hb history [页码]`：分页查看当前已续接会话的多轮历史问答（也可点卡片上的「📜 历史多轮」）',
           '- `/hb send <内容>`：显式发送续聊（适合发送 `/` 开头内容）',
           '- `/hb status`：查看全部驱动健康状态与当前绑定',
           '- `/hb detach`：断开续接，恢复正常 Bot 对话',
@@ -982,6 +1230,40 @@ async function handleCardAction(body) {
     };
   }
 
+  if (info.actionName === 'harness-bridge.history') {
+    const bindingKey = String(info.val.bindingKey || computeBindingKey({ larkAppId: info.larkAppId, ...chatContext }));
+    const binding =
+      store.getBinding(bindingKey) ||
+      (info.val.driverId && info.val.sid ? store.findBindingsBySession(info.val.driverId, info.val.sid)[0] : null);
+    if (!binding) {
+      return { schemaVersion: 1, ack: { toast: { type: 'warning', content: '当前会话已断开绑定' } } };
+    }
+    const driver = getDriver(binding.driverId);
+    if (!driver || typeof driver.getRecentTurns !== 'function') {
+      return { schemaVersion: 1, ack: { toast: { type: 'warning', content: '当前驱动暂不支持历史多轮查询' } } };
+    }
+    const page = Math.max(1, Number(info.val.page || 1));
+    const pageSize = Math.min(Math.max(Number(info.val.pageSize || 3), 1), 6);
+    const historyResult = await driver.getRecentTurns(binding.sessionId, { page, pageSize });
+    const card = buildHistoryCard({
+      binding,
+      num: store.ensureNum(binding.driverId, binding.sessionId),
+      historyResult,
+    });
+    return {
+      schemaVersion: 1,
+      ack: {
+        toast: {
+          type: 'info',
+          content: historyResult.total
+            ? `历史多轮 · 共 ${historyResult.total} 轮（第 ${historyResult.page}/${historyResult.totalPages} 页）`
+            : '暂无历史完成轮次',
+        },
+        card,
+      },
+    };
+  }
+
   if (info.actionName === 'harness-bridge.refresh') {
     const bindingKey = String(info.val.bindingKey || computeBindingKey({ larkAppId: info.larkAppId, ...chatContext }));
     const binding =
@@ -1005,11 +1287,25 @@ async function handleCardAction(body) {
       };
       store.setBinding(binding);
     }
+    if (sessRes.session?.runState === 'RUN_STATE_RUNNING') {
+      const ref = makeSessionRef(binding.driverId, binding.sessionId);
+      if (!activeWatchers.has(ref) && !activeSubprocessRuns.has(binding.bindingKey)) {
+        if (binding.driverId === 'antigravity') {
+          startWatchAgy(binding.sessionId, lastReply.watermark, { ensureCard: true });
+        } else if (typeof driver?.getLiveActivity === 'function') {
+          startWatchLiveSession(binding.driverId, binding.sessionId, lastReply.watermark);
+        }
+      }
+    }
     const card = buildAttachedCard({
       binding,
       num: store.ensureNum(binding.driverId, binding.sessionId),
       session: sessRes.session || binding,
       lastReply,
+      statusNote:
+        sessRes.session?.runState === 'RUN_STATE_RUNNING'
+          ? '🔵 检测到原会话正在运行，将在下方实时同步执行过程并在完成后更新回复。'
+          : '',
       frozen: false,
     });
     return {
@@ -1171,6 +1467,7 @@ async function handleDshStop(body) {
     const existing = activeSubprocessRuns.get(binding.bindingKey);
     if (existing?.runId === runId) {
       if (existing.heartbeatTimer) clearInterval(existing.heartbeatTimer);
+      if (existing.progressTimer) clearTimeout(existing.progressTimer);
       activeSubprocessRuns.delete(binding.bindingKey);
     }
     if (body.type === 'done') {

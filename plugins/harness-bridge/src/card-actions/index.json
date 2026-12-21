@@ -4,6 +4,7 @@
   "actions": [
     "harness-bridge.attach",
     "harness-bridge.detach",
+    "harness-bridge.history",
     "harness-bridge.list",
     "harness-bridge.refresh",
     "harness-bridge.reply"

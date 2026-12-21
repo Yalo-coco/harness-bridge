@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { formatActivityMarkdown, pushRollingStep, summarizeToolCall } from '../core/progress.js';
 
 const SIDECAR_BASE = process.env.AGY_BRIDGE_SIDECAR_URL || 'http://127.0.0.1:19471';
 const AGY_DATA_DIR = path.join(os.homedir(), '.gemini', 'antigravity');
@@ -69,7 +70,11 @@ function querySummariesMetadata() {
       ORDER BY last_modified_time DESC
       LIMIT 200;
     `;
-    execFile(resolveSqlite3(), ['-readonly', '-json', SUMMARY_DB_PATH, sql], { timeout: 5000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
+    execFile(
+      resolveSqlite3(),
+      ['-cmd', '.timeout 2000', '-cmd', 'PRAGMA query_only=ON;', '-json', SUMMARY_DB_PATH, sql],
+      { timeout: 5000, maxBuffer: 8 * 1024 * 1024 },
+      (err, stdout) => {
       if (err || !stdout.trim()) {
         resolve(new Map());
         return;
@@ -107,6 +112,46 @@ function wsShort(ws) {
   if (!ws) return '';
   const cleaned = String(ws).replace(/\/+$/, '');
   return path.basename(cleaned) || cleaned;
+}
+
+function extractAgyUserPrompt(obj) {
+  if (!obj || typeof obj.content !== 'string') return '';
+  const raw = obj.content.trim();
+  if (!raw) return '';
+  if (obj.source === 'USER_EXPLICIT') {
+    const m = raw.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
+    const extracted = (m ? m[1] : raw).trim();
+    return extracted;
+  }
+  if (obj.source === 'SYSTEM' && obj.type === 'SYSTEM_MESSAGE') {
+    // Messages injected by our Antigravity sidecar appear as high-priority system messages.
+    const m = raw.match(/sender=system\s+priority=MESSAGE_PRIORITY_HIGH\s+content=([\s\S]*?)\s*<\/SYSTEM_MESSAGE>/);
+    if (m && m[1] && !m[1].trim().startsWith('[Notice]')) {
+      return m[1].trim();
+    }
+  }
+  return '';
+}
+
+function resolveFullContentMap(fullPath, targetSteps) {
+  const result = new Map();
+  if (!targetSteps.size || !fs.existsSync(fullPath)) return result;
+  try {
+    const lines = fs.readFileSync(fullPath, 'utf8').split('\n').filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      let fo;
+      try {
+        fo = JSON.parse(lines[i]);
+      } catch {
+        continue;
+      }
+      if (targetSteps.has(fo.step_index) && typeof fo.content === 'string' && fo.content.trim()) {
+        result.set(fo.step_index, fo.content.trim());
+        if (result.size >= targetSteps.size) break;
+      }
+    }
+  } catch {}
+  return result;
 }
 
 export const antigravityDriver = {
@@ -305,6 +350,163 @@ export const antigravityDriver = {
       model: lastReply.model || '',
       createdAt: lastReply.created_at || '',
       lastUserInput,
+    };
+  },
+
+  async getRecentTurns(sessionId, { page = 1, pageSize = 3, explicitTranscriptPath = '' } = {}) {
+    const safePage = Math.max(1, Number(page) || 1);
+    const safePageSize = Math.min(Math.max(Number(pageSize) || 3, 1), 6);
+    const logsDir = explicitTranscriptPath
+      ? path.dirname(explicitTranscriptPath)
+      : path.join(AGY_DATA_DIR, 'brain', sessionId, '.system_generated', 'logs');
+    const compactPath = explicitTranscriptPath || path.join(logsDir, 'transcript.jsonl');
+    const fullPath = path.join(logsDir, 'transcript_full.jsonl');
+
+    if (!fs.existsSync(compactPath)) {
+      return { ok: true, total: 0, page: 1, totalPages: 1, pageSize: safePageSize, turns: [] };
+    }
+
+    const lines = fs.readFileSync(compactPath, 'utf8').split('\n').filter(Boolean);
+    const turns = [];
+    let current = null;
+
+    const flushCurrent = () => {
+      if (current && (current.reply || current.prompt)) {
+        turns.push(current);
+      }
+      current = null;
+    };
+
+    for (const line of lines) {
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const userPrompt = extractAgyUserPrompt(obj);
+      if (userPrompt) {
+        flushCurrent();
+        current = {
+          prompt: userPrompt,
+          reply: '',
+          model: '',
+          createdAt: obj.created_at || '',
+          stepIndex: typeof obj.step_index === 'number' ? obj.step_index : -1,
+          truncated: false,
+        };
+        continue;
+      }
+      if (
+        obj.source === 'MODEL' &&
+        obj.type === 'PLANNER_RESPONSE' &&
+        obj.status === 'DONE' &&
+        typeof obj.content === 'string' &&
+        obj.content.trim()
+      ) {
+        if (!current) {
+          current = { prompt: '', reply: '', model: '', createdAt: '', stepIndex: -1, truncated: false };
+        }
+        current.reply = obj.content.trim();
+        current.model = obj.model || current.model;
+        current.createdAt = obj.created_at || current.createdAt;
+        current.stepIndex = typeof obj.step_index === 'number' ? obj.step_index : current.stepIndex;
+        current.truncated = Array.isArray(obj.truncated_fields) && obj.truncated_fields.includes('content');
+      }
+    }
+    flushCurrent();
+
+    const numbered = turns
+      .filter((t) => t.reply)
+      .map((t, idx) => ({ ...t, turnIndex: idx + 1 }));
+    const total = numbered.length;
+    const totalPages = Math.max(1, Math.ceil(total / safePageSize));
+    const clampedPage = Math.min(safePage, totalPages);
+    const reversed = [...numbered].reverse();
+    const start = (clampedPage - 1) * safePageSize;
+    const pageSlice = reversed.slice(start, start + safePageSize);
+
+    const truncatedSteps = new Set(pageSlice.filter((t) => t.truncated && t.stepIndex >= 0).map((t) => t.stepIndex));
+    if (truncatedSteps.size) {
+      const fullMap = resolveFullContentMap(fullPath, truncatedSteps);
+      for (const item of pageSlice) {
+        if (item.truncated && fullMap.has(item.stepIndex)) {
+          item.reply = fullMap.get(item.stepIndex);
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      total,
+      page: clampedPage,
+      totalPages,
+      pageSize: safePageSize,
+      turns: pageSlice.map(({ turnIndex, prompt, reply, model, createdAt }) => ({
+        turnIndex,
+        prompt,
+        reply,
+        model,
+        createdAt,
+      })),
+    };
+  },
+
+  async getLiveActivity(sessionId, { sinceWatermark = -1, explicitTranscriptPath = '' } = {}) {
+    const logsDir = explicitTranscriptPath
+      ? path.dirname(explicitTranscriptPath)
+      : path.join(AGY_DATA_DIR, 'brain', sessionId, '.system_generated', 'logs');
+    const compactPath = explicitTranscriptPath || path.join(logsDir, 'transcript.jsonl');
+
+    if (!fs.existsSync(compactPath)) {
+      return { found: false, watermark: sinceWatermark, steps: [], latestText: '', text: '', promptText: '' };
+    }
+
+    const lines = fs.readFileSync(compactPath, 'utf8').split('\n').filter(Boolean);
+    const steps = [];
+    let latestWatermark = sinceWatermark;
+    let latestText = '';
+    let promptText = '';
+
+    for (const line of lines) {
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const stepIdx = typeof obj.step_index === 'number' ? obj.step_index : -1;
+      if (stepIdx <= sinceWatermark) continue;
+      if (stepIdx > latestWatermark) latestWatermark = stepIdx;
+
+      const u = extractAgyUserPrompt(obj);
+      if (u) {
+        promptText = u;
+        continue;
+      }
+
+      if (obj.source === 'MODEL' && obj.type === 'PLANNER_RESPONSE') {
+        if (Array.isArray(obj.tool_calls) && obj.tool_calls.length) {
+          for (const tc of obj.tool_calls) {
+            pushRollingStep(steps, summarizeToolCall(tc?.name || 'tool', tc?.args || ''), 8);
+          }
+        } else if (typeof obj.thinking === 'string' && obj.thinking.trim() && !(obj.content || '').trim()) {
+          pushRollingStep(steps, '💭 思考分析中…', 8);
+        }
+        if (obj.status === 'DONE' && typeof obj.content === 'string' && obj.content.trim()) {
+          latestText = obj.content.trim();
+        }
+      }
+    }
+
+    const text = formatActivityMarkdown({ steps, latestText });
+    return {
+      found: Boolean(text || latestWatermark > sinceWatermark),
+      watermark: latestWatermark,
+      steps,
+      latestText,
+      text,
+      promptText,
     };
   },
 

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { formatActivityMarkdown, pushRollingStep, summarizeToolCall, truncateLine } from '../core/progress.js';
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
 const PROJCACHE_SESSIONS_DIR = path.join(DSH_HOME, 'storages', 'session_projcache', 'sessions');
@@ -111,6 +112,21 @@ function extractAssistantText(content) {
     .map((block) => block.text)
     .join('')
     .trim();
+}
+
+function extractAssistantSteps(content) {
+  if (!Array.isArray(content)) return [];
+  const out = [];
+  for (const block of content) {
+    if (!block || typeof block !== 'object') continue;
+    if (block.type === 'tool_use') {
+      out.push(summarizeToolCall(block.name || 'tool', block.input || ''));
+    } else if (block.type === 'thinking') {
+      const thought = typeof block.thinking === 'string' ? block.thinking : typeof block.text === 'string' ? block.text : '';
+      out.push(thought ? `💭 ${truncateLine(thought, 76)}` : '💭 推理思考中…');
+    }
+  }
+  return out;
 }
 
 function formatDshError(err) {
@@ -441,8 +457,18 @@ function startSidecarTurn(sidecar, sessionId, promptText, opts = {}) {
         return;
       }
       pollFailures = 0;
-      if (turn.content && turn.content !== lastProgress) {
-        lastProgress = String(turn.content);
+      const sidecarSteps = Array.isArray(turn.steps) ? turn.steps.filter(Boolean) : [];
+      const sidecarContent = String(turn.content || '').trim();
+      let formattedProgress = formatActivityMarkdown({ steps: sidecarSteps, latestText: sidecarContent });
+      if (!formattedProgress) {
+        if (turn.status === 'queued') {
+          formattedProgress = '📥 已入队，等待 DSH Desktop 执行…';
+        } else if (turn.status === 'running') {
+          formattedProgress = '🚀 DSH Desktop 正在执行…';
+        }
+      }
+      if (formattedProgress && formattedProgress !== lastProgress) {
+        lastProgress = formattedProgress;
         onProgress?.(lastProgress);
       }
       if (turn.status === 'done') {
@@ -641,6 +667,115 @@ export const dshDriver = {
     };
   },
 
+  async getRecentTurns(sessionId, { page = 1, pageSize = 3 } = {}) {
+    const safePage = Math.max(1, Number(page) || 1);
+    const safePageSize = Math.min(Math.max(Number(pageSize) || 3, 1), 6);
+    if (!isSafeSessionId(sessionId)) {
+      return { ok: true, total: 0, page: 1, totalPages: 1, pageSize: safePageSize, turns: [] };
+    }
+    const record = readSessionRecord(sessionId);
+    if (!record) {
+      return { ok: true, total: 0, page: 1, totalPages: 1, pageSize: safePageSize, turns: [] };
+    }
+    const rows = record.rows || {};
+    const route = resolveModelRoute(rows);
+    const meta = rows.sessionListMetadata?.val || {};
+    const lastTs = Number(meta.lastPromptAt || record.identity?.createdAt || 0);
+    const lastIso = lastTs ? new Date(lastTs).toISOString() : '';
+    const rawTurns = Array.isArray(rows.turnOutline?.val?.turns) ? rows.turnOutline.val.turns : [];
+
+    const completed = [];
+    for (let i = 0; i < rawTurns.length; i++) {
+      const t = rawTurns[i] || {};
+      const reply = String(t.response || '').trim();
+      const prompt = String(t.prompt || '').trim();
+      if (!reply) continue;
+      const ts = Number(t.updatedAt || t.createdAt || t.timestamp || 0);
+      completed.push({
+        turnIndex: completed.length + 1,
+        prompt,
+        reply,
+        model: String(t.model || route.model || 'dsh'),
+        createdAt: ts ? new Date(ts).toISOString() : i === rawTurns.length - 1 ? lastIso : '',
+      });
+    }
+
+    const total = completed.length;
+    const totalPages = Math.max(1, Math.ceil(total / safePageSize));
+    const clampedPage = Math.min(safePage, totalPages);
+    const reversed = [...completed].reverse();
+    const start = (clampedPage - 1) * safePageSize;
+    return {
+      ok: true,
+      total,
+      page: clampedPage,
+      totalPages,
+      pageSize: safePageSize,
+      turns: reversed.slice(start, start + safePageSize),
+    };
+  },
+
+  async getLiveActivity(sessionId) {
+    if (!isSafeSessionId(sessionId)) {
+      return { found: false, running: false, promptText: '', steps: [], latestText: '', text: '', model: 'dsh', watermark: -1 };
+    }
+    const record = readSessionRecord(sessionId);
+    const rows = record?.rows || {};
+    const route = resolveModelRoute(rows);
+    const turns = Array.isArray(rows.turnOutline?.val?.turns) ? rows.turnOutline.val.turns : [];
+    const openTurn = rows.turnBoundary?.val?.openTurnStartSeq;
+    const sidecar = await probeSidecar();
+    const running = Boolean(
+      (openTurn !== null && openTurn !== undefined) || (sidecar.ok && sidecar.running.has(sessionId))
+    );
+
+    let steps = [];
+    let latestText = '';
+    let promptText = '';
+    let model = route.model || 'dsh';
+
+    if (turns.length) {
+      const last = turns[turns.length - 1] || {};
+      if (running && !String(last.response || '').trim()) {
+        promptText = String(last.prompt || '').trim();
+      }
+    }
+
+    if (sidecar.ok) {
+      try {
+        const res = await sidecarHttpJson(
+          sidecar.state,
+          'GET',
+          `/session-activity?sessionId=${encodeURIComponent(sessionId)}`,
+          { timeoutMs: 2000 }
+        );
+        if (res.status === 200) {
+          const parsed = JSON.parse(res.body || '{}');
+          const act = parsed?.activity;
+          if (act) {
+            if (Array.isArray(act.steps) && act.steps.length) steps = act.steps.slice(-8);
+            if (act.latestText) latestText = String(act.latestText).trim();
+            if (act.promptText) promptText = String(act.promptText).trim();
+            if (act.model) model = String(act.model);
+          }
+        }
+      } catch {}
+    }
+
+    const formatted = formatActivityMarkdown({ steps, latestText });
+    const text = formatted || (running ? '🚀 DSH 原会话正在执行中…' : '');
+    return {
+      found: Boolean(text || running),
+      running,
+      promptText,
+      steps,
+      latestText,
+      text,
+      model,
+      watermark: turns.length,
+    };
+  },
+
   runTurn(sessionId, promptText, opts) {
     if (!isSafeSessionId(sessionId)) {
       return deferError(opts?.onError, '无效的 DSH 会话 ID');
@@ -711,7 +846,13 @@ export const dshDriver = {
     let nextId = 1;
     let lastAssistantText = '';
     let lastTurnEnd = null;
+    const steps = [];
     const pending = new Map();
+
+    const emitSdkProgress = () => {
+      const formatted = formatActivityMarkdown({ steps, latestText: lastAssistantText });
+      if (formatted) onProgress?.(formatted);
+    };
 
     const rejectPending = (err) => {
       for (const { reject } of pending.values()) reject(err);
@@ -766,11 +907,17 @@ export const dshDriver = {
       if (msg.method === 'session.event' && msg.params?.sessionId === sessionId) {
         const event = msg.params.event || {};
         if (event.type === 'assistant/message') {
-          const text = extractAssistantText(event.data?.message?.content);
-          if (text) {
-            lastAssistantText = text;
-            onProgress?.(text);
+          const contentBlocks = event.data?.message?.content;
+          let changed = false;
+          for (const stepLabel of extractAssistantSteps(contentBlocks)) {
+            if (pushRollingStep(steps, stepLabel, 8)) changed = true;
           }
+          const text = extractAssistantText(contentBlocks);
+          if (text && text !== lastAssistantText) {
+            lastAssistantText = text;
+            changed = true;
+          }
+          if (changed) emitSdkProgress();
         } else if (event.type === 'turn/end') {
           lastTurnEnd = event.data?.reason || null;
         }
@@ -851,6 +998,10 @@ export const dshDriver = {
           sessionId,
           contentBlocks: [{ type: 'text', text: String(promptText || '') }],
         });
+        if (!finished) {
+          pushRollingStep(steps, '🚀 已提交，DSH SDK 开始执行…', 8);
+          emitSdkProgress();
+        }
         await request('session/wait', { sessionId });
         if (finished) return;
         if (lastTurnEnd && lastTurnEnd.kind === 'error') {

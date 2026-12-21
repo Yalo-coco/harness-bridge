@@ -193,10 +193,18 @@ export function buildSessionListCard({
     });
   }
 
-  if (items.some((item) => item.live)) {
+  const hasLiveDsh = items.some((item) => item.live && item.driverId === 'dsh');
+  const hasLiveCodex = items.some((item) => item.live && item.driverId === 'codex');
+  if (hasLiveDsh || hasLiveCodex) {
+    const note =
+      hasLiveDsh && hasLiveCodex
+        ? '🟢 桌面端活会话直连已就绪，已打开的会话也可以直接从飞书续接。'
+        : hasLiveCodex
+          ? '🟢 Codex 活跃会话支持队列直连（`codex queue`），已打开或运行中的会话也可直接从飞书续聊。'
+          : '🟢 DSH Desktop 侧桥已连接，桌面端已打开的会话也可以直接从飞书续接。';
     elements.push({
       tag: 'markdown',
-      content: '🟢 DSH Desktop 侧桥已连接，桌面端已打开的会话也可以直接从飞书续接。',
+      content: note,
     });
   }
 
@@ -551,6 +559,35 @@ export function buildAttachedCard({ binding, num, session, lastReply, statusNote
           elements: [
             {
               tag: 'button',
+              text: { tag: 'plain_text', content: '📜 历史多轮' },
+              type: 'default',
+              size: 'small',
+              behaviors: [
+                {
+                  type: 'callback',
+                  value: {
+                    action: 'harness-bridge.history',
+                    driverId: binding.driverId,
+                    sid: binding.sessionId,
+                    bindingKey: binding.bindingKey,
+                    page: 1,
+                    pageSize: 3,
+                    chatId: binding.chatId,
+                    chatType: binding.chatType,
+                    anchor: binding.anchor || '',
+                    larkAppId: binding.larkAppId || '',
+                  },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          tag: 'column',
+          width: 'auto',
+          elements: [
+            {
+              tag: 'button',
               text: { tag: 'plain_text', content: '🔄 拉取最新回复' },
               type: 'default',
               size: 'small',
@@ -667,7 +704,7 @@ export function buildPendingTurnCard({
   } else if (intermediateText && intermediateText.trim()) {
     elements.push({
       tag: 'markdown',
-      content: `🔵 **阶段进展**（已耗时 ${formatDuration(elapsedSec)}，仍在执行中…）\n\n${truncateText(intermediateText.trim(), 2800)}`,
+      content: `🔵 **执行过程**（已耗时 ${formatDuration(elapsedSec)}，仍在执行中…）\n\n${truncateText(intermediateText.trim(), 2800)}`,
     });
   } else {
     elements.push({
@@ -810,6 +847,35 @@ export function buildReplyPushCards({
             elements: [
               {
                 tag: 'button',
+                text: { tag: 'plain_text', content: '📜 历史多轮' },
+                type: 'default',
+                size: 'small',
+                behaviors: [
+                  {
+                    type: 'callback',
+                    value: {
+                      action: 'harness-bridge.history',
+                      driverId: binding.driverId,
+                      sid: binding.sessionId,
+                      bindingKey: binding.bindingKey,
+                      page: 1,
+                      pageSize: 3,
+                      chatId: binding.chatId,
+                      chatType: binding.chatType,
+                      anchor: binding.anchor || '',
+                      larkAppId: binding.larkAppId || '',
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            tag: 'column',
+            width: 'auto',
+            elements: [
+              {
+                tag: 'button',
                 text: { tag: 'plain_text', content: '📋 切换会话' },
                 type: 'default',
                 size: 'small',
@@ -877,6 +943,196 @@ export function buildReplyPushCards({
       body: { elements },
     };
   });
+}
+
+export function buildHistoryCard({ binding, num, historyResult }) {
+  const shortId = binding.sessionId.slice(0, 8);
+  const title = escapeMdTitle(truncateText(binding.title, 34));
+  const hName = driverDisplayName(binding.driverId);
+  const hTag = driverShortLabel(binding.driverId);
+
+  const total = Number(historyResult?.total || 0);
+  const page = Math.max(1, Number(historyResult?.page || 1));
+  const totalPages = Math.max(1, Number(historyResult?.totalPages || 1));
+  const pageSize = Math.max(1, Number(historyResult?.pageSize || 3));
+  const turns = Array.isArray(historyResult?.turns) ? historyResult.turns : [];
+
+  const elements = [];
+
+  if (!turns.length) {
+    elements.push({
+      tag: 'markdown',
+      content: '当前会话暂无可展示的历史完成轮次。',
+    });
+  } else {
+    const startRank = (page - 1) * pageSize + 1;
+    const endRank = startRank + turns.length - 1;
+    elements.push({
+      tag: 'markdown',
+      content: `<font color='grey'>按时间倒序展示最近第 ${startRank}～${endRank} 条（共 ${total} 轮完成记录）· 单轮超长回复已摘要截断</font>`,
+    });
+
+    turns.forEach((turn, idx) => {
+      const promptClean = String(turn.prompt || '').trim();
+      const replyClean = String(turn.reply || '').trim();
+      const promptHeader = promptClean ? escapeMdTitle(truncateText(promptClean, 28)) : '对话记录';
+      const timeLabel = turn.createdAt ? formatTimeCST(turn.createdAt) : '';
+      const panelTitle = `第 ${turn.turnIndex} 轮 · ${promptHeader}${timeLabel ? ` · ${timeLabel}` : ''}`;
+
+      const bodyParts = [];
+      const metaParts = [
+        turn.model ? `模型 \`${turn.model}\`` : '',
+        timeLabel ? timeLabel : '',
+      ].filter(Boolean);
+      if (metaParts.length) {
+        bodyParts.push(`<font color='grey'>${metaParts.join(' · ')}</font>`);
+      }
+      if (promptClean) {
+        const quoted = truncateText(promptClean, 360)
+          .split('\n')
+          .map((l) => `> ${l}`)
+          .join('\n');
+        bodyParts.push(`💬 **提问**\n${quoted}`);
+      }
+      if (replyClean) {
+        bodyParts.push(`🟢 **回复**\n${truncateText(replyClean, 1400)}`);
+      }
+
+      elements.push({
+        tag: 'collapsible_panel',
+        expanded: page === 1 && idx === 0 && replyClean.length <= 500,
+        header: {
+          title: {
+            tag: 'plain_text',
+            content: truncateText(panelTitle, 64),
+          },
+        },
+        border: { color: 'grey', corner_radius: '5px' },
+        elements: [
+          {
+            tag: 'markdown',
+            content: bodyParts.join('\n\n') || '（无内容）',
+          },
+        ],
+      });
+    });
+  }
+
+  const navCols = [];
+  const baseValue = {
+    driverId: binding.driverId,
+    sid: binding.sessionId,
+    bindingKey: binding.bindingKey,
+    pageSize,
+    chatId: binding.chatId,
+    chatType: binding.chatType,
+    anchor: binding.anchor || '',
+    larkAppId: binding.larkAppId || '',
+  };
+
+  if (page > 1) {
+    navCols.push({
+      tag: 'column',
+      width: 'auto',
+      elements: [
+        {
+          tag: 'button',
+          text: { tag: 'plain_text', content: '← 较新' },
+          type: 'default',
+          size: 'small',
+          behaviors: [
+            {
+              type: 'callback',
+              value: { ...baseValue, action: 'harness-bridge.history', page: page - 1 },
+            },
+          ],
+        },
+      ],
+    });
+  }
+
+  if (page < totalPages) {
+    navCols.push({
+      tag: 'column',
+      width: 'auto',
+      elements: [
+        {
+          tag: 'button',
+          text: { tag: 'plain_text', content: '较早 →' },
+          type: 'default',
+          size: 'small',
+          behaviors: [
+            {
+              type: 'callback',
+              value: { ...baseValue, action: 'harness-bridge.history', page: page + 1 },
+            },
+          ],
+        },
+      ],
+    });
+  }
+
+  navCols.push({
+    tag: 'column',
+    width: 'auto',
+    elements: [
+      {
+        tag: 'button',
+        text: { tag: 'plain_text', content: '🔄 刷新历史' },
+        type: 'default',
+        size: 'small',
+        behaviors: [
+          {
+            type: 'callback',
+            value: { ...baseValue, action: 'harness-bridge.history', page },
+          },
+        ],
+      },
+    ],
+  });
+
+  navCols.push({
+    tag: 'column',
+    width: 'auto',
+    elements: [
+      {
+        tag: 'button',
+        text: { tag: 'plain_text', content: '↩ 返回续接卡' },
+        type: 'primary_filled',
+        size: 'small',
+        behaviors: [
+          {
+            type: 'callback',
+            value: { ...baseValue, action: 'harness-bridge.refresh' },
+          },
+        ],
+      },
+    ],
+  });
+
+  elements.push({
+    tag: 'column_set',
+    flex_mode: 'none',
+    horizontal_spacing: '8px',
+    columns: navCols,
+  });
+
+  return {
+    schema: '2.0',
+    config: { wide_screen_mode: true, update_multi: true },
+    header: {
+      template: 'indigo',
+      title: {
+        tag: 'plain_text',
+        content: `📜 历史多轮 · #${num} [${hTag}] ${title}`,
+      },
+      subtitle: {
+        tag: 'plain_text',
+        content: `共 ${total} 轮 · 第 ${page}/${totalPages} 页 · ${hName} ID ${shortId}`,
+      },
+    },
+    body: { elements },
+  };
 }
 
 export function buildDetachedCard({ prevTitle = '', prevDriverId = '', chatContext, larkAppId }) {

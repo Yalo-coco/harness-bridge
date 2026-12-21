@@ -24,6 +24,69 @@ function extractAssistantText(content) {
     .trim();
 }
 
+function truncateLine(raw, maxLen = 88) {
+  const clean = String(raw || '')
+    .replace(/\r?\n/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return '';
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1)}…`;
+}
+
+function pickToolArgPreview(obj) {
+  if (!obj || typeof obj !== 'object') return '';
+  for (const key of ['cmd', 'command', 'path', 'file_path', 'query', 'url', 'pattern', 'description']) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  return '';
+}
+
+function summarizeToolCall(toolName, rawArgs) {
+  const name = String(toolName || 'tool').trim() || 'tool';
+  let detail = '';
+  if (typeof rawArgs === 'string') {
+    const trimmed = rawArgs.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        detail = pickToolArgPreview(JSON.parse(trimmed));
+      } catch {
+        detail = trimmed;
+      }
+    } else {
+      detail = trimmed;
+    }
+  } else if (rawArgs && typeof rawArgs === 'object') {
+    detail = pickToolArgPreview(rawArgs);
+  }
+  const clean = truncateLine(detail, 64);
+  return clean ? `🔧 \`${name}\` ${clean}` : `🔧 \`${name}\``;
+}
+
+function pushRollingStep(steps, label, maxSteps = 8) {
+  const clean = truncateLine(label, 96);
+  if (!clean) return;
+  if (steps.length && steps[steps.length - 1] === clean) return;
+  steps.push(clean);
+  if (steps.length > maxSteps) steps.splice(0, steps.length - maxSteps);
+}
+
+function extractAssistantSteps(content) {
+  if (!Array.isArray(content)) return [];
+  const out = [];
+  for (const block of content) {
+    if (!block || typeof block !== 'object') continue;
+    if (block.type === 'tool_use') {
+      out.push(summarizeToolCall(block.name || 'tool', block.input || ''));
+    } else if (block.type === 'thinking') {
+      const thought = typeof block.thinking === 'string' ? block.thinking : typeof block.text === 'string' ? block.text : '';
+      out.push(thought ? `💭 ${truncateLine(thought, 76)}` : '💭 推理思考中…');
+    }
+  }
+  return out;
+}
+
 function errorPayload(error) {
   return {
     code: typeof error?.code === 'string' && error.code ? error.code : undefined,
@@ -90,8 +153,18 @@ export function apply(ctx) {
   const turns = new Map(); // requestId -> turn
   const turnsBySession = new Map(); // sessionId -> Set<turn>
   const latestTurn = new Map(); // sessionId -> latest turn number
+  const sessionActivity = new Map(); // sessionId -> { running, promptText, steps, latestText, model, updatedAt }
   let server = null;
   let started = false;
+
+  const ensureActivity = (sessionId) => {
+    let act = sessionActivity.get(sessionId);
+    if (!act) {
+      act = { running: false, promptText: '', steps: [], latestText: '', model: '', updatedAt: Date.now() };
+      sessionActivity.set(sessionId, act);
+    }
+    return act;
+  };
 
   const warn = (...args) => {
     try {
@@ -187,6 +260,14 @@ export function apply(ctx) {
 
     if (event.type === 'turn/start') {
       latestTurn.set(sessionId, event.data?.turn);
+      sessionActivity.set(sessionId, {
+        running: true,
+        promptText: '',
+        steps: [],
+        latestText: '',
+        model: '',
+        updatedAt: Date.now(),
+      });
       return;
     }
 
@@ -202,6 +283,12 @@ export function apply(ctx) {
     }
 
     if (event.type === 'user/message') {
+      const act = ensureActivity(sessionId);
+      const userText = extractAssistantText(event.data?.message?.content || event.data?.content);
+      if (userText) {
+        act.promptText = userText;
+        act.updatedAt = Date.now();
+      }
       const requestId = event.data?.source?.rpcId;
       const turn = requestId ? turns.get(requestId) : undefined;
       if (!turn || turn.sessionId !== sessionId) return;
@@ -213,18 +300,29 @@ export function apply(ctx) {
       return;
     }
 
-    const set = turnsBySession.get(sessionId);
-    if (!set || !set.size) return;
-
     if (event.type === 'assistant/message') {
+      const contentBlocks = event.data?.message?.content;
+      const text = extractAssistantText(contentBlocks);
+      const stepLabels = extractAssistantSteps(contentBlocks);
+      const source = event.data?.message?.source;
+
+      const act = ensureActivity(sessionId);
+      act.running = true;
+      for (const label of stepLabels) pushRollingStep(act.steps, label, 8);
+      if (text) act.latestText = text;
+      if (source?.model) act.model = source.model;
+      act.updatedAt = Date.now();
+
+      const set = turnsBySession.get(sessionId);
+      if (!set || !set.size) return;
+
       for (const turn of set) {
         if (turn.turnNumber === undefined || turn.turnNumber === null) continue;
         if (event.data?.turn !== turn.turnNumber) continue;
         if (turn.userSeq !== null && event.seq <= turn.userSeq) continue;
-        const text = extractAssistantText(event.data?.message?.content);
-        if (!text) continue;
-        turn.lastText = text;
-        const source = event.data?.message?.source;
+        for (const label of stepLabels) pushRollingStep(turn.steps, label, 8);
+        if (text) turn.lastText = text;
+        if (!text && !stepLabels.length) continue;
         if (source?.provider) turn.provider = source.provider;
         if (source?.model) turn.model = source.model;
         turn.status = 'running';
@@ -234,6 +332,14 @@ export function apply(ctx) {
     }
 
     if (event.type === 'turn/end') {
+      const act = sessionActivity.get(sessionId);
+      if (act) {
+        act.running = false;
+        act.updatedAt = Date.now();
+      }
+      const set = turnsBySession.get(sessionId);
+      if (!set || !set.size) return;
+
       for (const turn of [...set]) {
         if (turn.turnNumber === undefined || turn.turnNumber === null) continue;
         if (event.data?.turn !== turn.turnNumber) continue;
@@ -316,6 +422,7 @@ export function apply(ctx) {
         userSeq: null,
         turnNumber: null,
         lastText: '',
+        steps: [],
         model: '',
         provider: '',
         error: null,
@@ -359,11 +466,19 @@ export function apply(ctx) {
           requestId: turn.requestId,
           status: turn.status,
           content: turn.lastText,
+          steps: turn.steps || [],
           model: turn.model || 'dsh',
           provider: turn.provider || '',
           error: turn.error,
         },
       });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/session-activity') {
+      const sessionId = String(url.searchParams.get('sessionId') || '').trim();
+      const act = sessionId ? sessionActivity.get(sessionId) || null : null;
+      sendJson(res, 200, { ok: true, activity: act });
       return;
     }
 

@@ -94,6 +94,13 @@ need_bin npm
 need_bin python3
 
 NODE_BIN="$(command -v node)"
+NODE_MAJOR="$("$NODE_BIN" -p "process.versions.node.split('.')[0]" 2>/dev/null || echo 0)"
+if [[ "$NODE_MAJOR" -lt 20 ]]; then
+  echo "⚠️  Node.js v20+ is recommended (detected: $("$NODE_BIN" -v 2>/dev/null || echo unknown))." >&2
+fi
+if ! command -v sqlite3 >/dev/null 2>&1; then
+  echo "⚠️  'sqlite3' CLI not found in PATH — Codex and Antigravity metadata queries require sqlite3." >&2
+fi
 
 DSH_DESKTOP_CLI="${DSH_DESKTOP_CLI:-}"
 if [[ -z "$DSH_DESKTOP_CLI" ]]; then
@@ -220,6 +227,9 @@ else
   if DSH_HOME="$DSH_HOME_DIR" "$DSH_DESKTOP_CLI" plugin --profile "$DSH_PROFILE_NAME" add "$DSH_SIDECAR_INSTALL_PATH"; then
     echo "    Installed @harness-bridge/dsh-sidecar into DSH profile '$DSH_PROFILE_NAME'."
     echo "    ⚠️  Quit and reopen DeepSeek Harness Desktop once to load the sidecar."
+  elif grep -q "@harness-bridge/dsh-sidecar" "$DSH_HOME_DIR/profiles/$DSH_PROFILE_NAME/package.json" 2>/dev/null; then
+    echo "    Updated @harness-bridge/dsh-sidecar files in place for DSH profile '$DSH_PROFILE_NAME'."
+    echo "    ⚠️  Quit and reopen DeepSeek Harness Desktop once to reload the updated sidecar."
   else
     echo "    ⚠️ DSH sidecar installation failed; continuing with SDK-only DSH support." >&2
   fi

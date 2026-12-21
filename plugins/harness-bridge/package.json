@@ -1,6 +1,6 @@
 {
   "name": "@botmux-ai/plugin-harness-bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Unified Botmux plugin bridging local AI Harnesses (Antigravity, Codex, DeepSeek Harness) into Feishu with a single /hb command, auto harness selection by Bot cliId, multi-bot zero-config Feishu API, and one-card-per-turn in-place updates.",
   "type": "module",
   "scripts": {

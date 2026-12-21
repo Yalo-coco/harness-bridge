@@ -23,7 +23,7 @@ input.on('line', (line) => {
       result: {
         protocolVersion: request.params?.protocolVersion ?? '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'harness-bridge', version: '0.2.0' },
+        serverInfo: { name: 'harness-bridge', version: '0.3.0' },
       },
     });
     return;
